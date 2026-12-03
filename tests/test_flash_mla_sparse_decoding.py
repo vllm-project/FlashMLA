@@ -24,7 +24,7 @@ Generate testcase for unit test
 """
 
 def gen_testcase() -> List[RawTestParam]:
-    # The DeepSeek-V4.1 KV cache formats (V41 / V41_FP4) are only supported on SM100f
+    # The 64/128-head V4.1 cases below require SM100f.
     supports_v41 = torch.cuda.get_device_capability()[0] >= 10
     correctness_cases = []
     corner_cases = []
@@ -233,7 +233,15 @@ _counter = kk.Counter()
     reason="SM90 small-head decode",
 )
 @pytest.mark.parametrize("heads", [8, 16, 32])
-@pytest.mark.parametrize("dim", [512, 576])
+@pytest.mark.parametrize(
+    "layout,extra_layout",
+    [
+        pytest.param(quant.KVCacheLayout.V4_FP8Sparse, None, id="v4"),
+        pytest.param(quant.KVCacheLayout.V32_FP8Sparse, None, id="v32"),
+        pytest.param(quant.KVCacheLayout.V41_FP8Sparse, None, id="v41"),
+        pytest.param(quant.KVCacheLayout.V41_FP8Sparse, quant.KVCacheLayout.V41_FP4, id="v41_fp4"),
+    ],
+)
 @pytest.mark.parametrize(
     "case",
     [
@@ -256,15 +264,16 @@ _counter = kk.Counter()
     ],
 )
 @torch.inference_mode()
-def test_small_heads_decode_preserves_sparse_attention(heads, dim, case):
-    """ETAP preserves FP8 attention, sink, empty-row and strided-output semantics."""
+def test_small_heads_decode_preserves_sparse_attention(heads, layout, extra_layout, case):
+    """ETAP preserves quantized attention, sink, empty-row and strided-output semantics."""
+    dim = layout.get_meta()[0]
     with torch.device("cuda"):
         # generate_testcase_for_decode uses the caller's default floating dtype.
         previous_dtype = torch.get_default_dtype()
         torch.set_default_dtype(torch.bfloat16)
         try:
             persistent = case.startswith("persistent")
-            extra = case in ("extra", "persistent_extra", "persistent_split")
+            extra = extra_layout is not None or case in ("extra", "persistent_extra", "persistent_split")
             lengths = case in ("length", "extra", "invariant", "persistent_length")
             p = RawTestParam(
                 b=(
@@ -291,7 +300,9 @@ def test_small_heads_decode_preserves_sparse_attention(heads, dim, case):
                 extra_s_k=257 if extra else None,
                 extra_topk=(512 if persistent else 509) if extra else None,
                 extra_block_size=(64 if persistent else 61) if extra else None,
-                have_extra_topk_length=case == "extra",
+                have_extra_topk_length=extra and lengths,
+                kvcache_layout=layout,
+                extra_kvcache_layout=extra_layout,
                 seed=42,
                 num_runs=0,
             ).to_test_param()
@@ -303,12 +314,13 @@ def test_small_heads_decode_preserves_sparse_attention(heads, dim, case):
             indices[..., ::2] = 2**31 - 1
             indices[..., 1::2] = -17
         if case in ("unaligned", "persistent_unaligned"):
-            cache = t.kv_scope.get_kvcache_for_flash_mla()
-            pages = cache.shape[0]
-            raw = cache.view(torch.uint8).reshape(pages, -1)
-            backing = torch.empty((pages, raw.shape[1] + 1), dtype=torch.uint8)
-            backing[:, 1:].copy_(raw)
-            t.kv_scope.blocked_k_quantized = backing[:, 1:].view(cache.shape)
+            for scope in [t.kv_scope] + ([t.extra_kv_scope] if extra else []):
+                cache = scope.get_kvcache_for_flash_mla()
+                pages = cache.shape[0]
+                raw = cache.view(torch.uint8).reshape(pages, -1)
+                backing = torch.empty((pages, raw.shape[1] + 1), dtype=torch.uint8)
+                backing[:, 1:].copy_(raw)
+                scope.blocked_k_quantized = backing[:, 1:].view(cache.shape)
             q_storage = torch.empty((*t.q.shape[:-1], dim + 1), dtype=torch.bfloat16)
             t.q = q_storage[..., 1:].copy_(t.q)
         else:
@@ -393,6 +405,9 @@ def test_small_heads_decode_preserves_sparse_attention(heads, dim, case):
                 indices=t.kv_scope.indices_in_kvcache[:1],
                 attn_sink=t.attn_sink,
                 topk_length=t.kv_scope.topk_length[:1],
+                extra_k_cache=t.extra_kv_scope.get_kvcache_for_flash_mla() if extra else None,
+                extra_indices_in_kvcache=t.extra_kv_scope.indices_in_kvcache[:1] if extra else None,
+                extra_topk_length=t.extra_kv_scope.topk_length[:1] if extra else None,
                 enable_batch_invariant=True,
             )
             torch.testing.assert_close(single[0], saved[0][:1], atol=0, rtol=0)
@@ -412,6 +427,51 @@ def test_small_heads_decode_preserves_sparse_attention(heads, dim, case):
                     abs_tol=1e-3, rel_tol=2.01 / 128, cos_diff_tol=5e-6,
                 )
                 torch.testing.assert_close(captured[1], expected[1], atol=1e-5, rtol=8.01 / 65536)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="SM90 small-head decode",
+)
+@pytest.mark.parametrize("heads", [8, 16, 32])
+@pytest.mark.parametrize("extra_layout", [quant.KVCacheLayout.V41_FP8Sparse, quant.KVCacheLayout.V41_FP4])
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@torch.inference_mode()
+def test_small_heads_v41_raw_cache_layout(heads, extra_layout, batch_invariant):
+    """Check token strides, per-group scales, and every FP4 code against dequantized values."""
+    with torch.device("cuda"):
+        main = torch.full((2, 3, 1, 528), 255, dtype=torch.uint8)
+        for row in (1, 4):
+            main.view(-1, 528)[row, :512] = 0
+            main.view(-1, 528)[row, 512:] = 127
+        extra = torch.full((2, 5, 1, extra_layout.get_bytes_per_token()), 255, dtype=torch.uint8)
+        elements = torch.arange(512, dtype=torch.int32)
+        for row in (3, 6):
+            token = extra.view(-1, extra.shape[-1])[row]
+            if extra_layout == quant.KVCacheLayout.V41_FP4:
+                codes = ((elements + row) % 16).to(torch.uint8)
+                token[:256] = codes[::2] | (codes[1::2] << 4)
+                scales = torch.tensor(
+                    [0, 1, 2, 7, 8, 15, 16, 31, 32, 47, 48, 55, 56, 63, 64, 71,
+                     72, 79, 80, 87, 88, 95, 96, 103, 104, 111, 112, 119, 120, 121, 125, 126],
+                    dtype=torch.uint8,
+                )
+                token[256:] = scales if row == 3 else scales.flip(0)
+            else:
+                token[:512] = ((elements + row) % 127).to(torch.uint8) | (((elements // 127) % 2).to(torch.uint8) << 7)
+                token[512:] = torch.arange(116, 132, dtype=torch.uint8) + row % 2
+        q = torch.zeros((1, 1, heads, 512), dtype=torch.bfloat16)
+        meta, _ = flash_mla.get_mla_metadata()
+        out, lse = flash_mla.flash_mla_with_kvcache(
+            q, main, None, None, 512, meta,
+            is_fp8_kvcache=True, indices=torch.tensor([[[1, 4]]], dtype=torch.int32),
+            extra_k_cache=extra, extra_indices_in_kvcache=torch.tensor([[[3, 6]]], dtype=torch.int32),
+            enable_batch_invariant=batch_invariant,
+        )
+        decoded = quant.dequantize_k_cache(extra.view(torch.float8_e4m3fn), extra_layout).view(-1, 512)
+        expected = (decoded[[3, 6]].float().sum(0) / 4).to(torch.bfloat16).expand_as(out)
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        torch.testing.assert_close(lse, torch.full_like(lse, 4.0).log(), atol=1e-6, rtol=0)
 
 
 @torch.inference_mode()

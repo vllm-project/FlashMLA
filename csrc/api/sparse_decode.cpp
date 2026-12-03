@@ -549,8 +549,8 @@ sparse_attn_decode_interface(
 
     const bool small_heads = arch.is_sm90a() && is_sm90_small_heads_h_q(h_q);
     if (small_heads) {
-        STD_TORCH_CHECK(model_type == ModelType::V4 || model_type == ModelType::V32,
-                        "SM90 small-head sparse decode requires V4 or V3.2 FP8 KV cache");
+        STD_TORCH_CHECK(model_type == ModelType::V4 || model_type == ModelType::V32 || model_type == ModelType::V41,
+                        "SM90 small-head sparse decode requires V3.2, V4 or V4.1 FP8 KV cache");
     }
 
     // The scheduled SM90 kernels and the preserved NVFP4 kernel always use
