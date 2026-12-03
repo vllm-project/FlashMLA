@@ -25,7 +25,7 @@ using namespace cute;
 // a KV buffer and an online softmax state; two groups merge in the epilogue.
 // V4 with eight heads uses one math group so two CTAs can reside on each SM.
 // SplitKV keeps partial outputs and log2 LSE in FP32 for the shared combine.
-template<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE, int H, bool SPLIT>
+template<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE, int H, bool SPLIT, bool ALIGNED_KV = true>
 struct EtapDecodeKernel {
 
 static_assert(H == 8 || H == 16 || H == 32);
@@ -231,7 +231,7 @@ static __device__ __forceinline__ void load_kv_block(
         }
     }
 
-    if constexpr (NUM_MATH_WARPGROUPS == 2) plan.bar_k_free[buf][0].wait(phase);
+    if constexpr (NUM_MATH_WARPGROUPS == 2 || !ALIGNED_KV) plan.bar_k_free[buf][0].wait(phase);
     // Scale groups are 128 / 64 / 32 / 16 elements for V3.2 / V4 / V4.1 FP8 / FP4.
     CUTE_UNROLL
     for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
@@ -263,7 +263,7 @@ static __device__ __forceinline__ void load_kv_block(
 
     CUTE_UNROLL
     for (int half = 0; half < 2; ++half) {
-        if constexpr (NUM_MATH_WARPGROUPS == 1) {
+        if constexpr (NUM_MATH_WARPGROUPS == 1 && ALIGNED_KV) {
             uint2 raw[HALF_KTILES][NUM_ROWS_PER_GROUP];
             uint4 rope[NUM_ROWS_PER_GROUP];
             CUTE_UNROLL
@@ -274,22 +274,14 @@ static __device__ __forceinline__ void load_kv_block(
                     if (col < QUANT_DIMS) {
                         uint2 value{};
                         const auto* src = rows[local_row] + col;
-                        if (is_token_valid[local_row]) {
-                            if ((reinterpret_cast<uintptr_t>(src) & 7) == 0)
-                                value = __ldg(reinterpret_cast<const uint2*>(src));
-                            else
-                                memcpy(&value, src, sizeof(value));
-                        }
+                        if (is_token_valid[local_row])
+                            value = __ldg(reinterpret_cast<const uint2*>(src));
                         raw[tile_idx - k_half_begin(half)][local_row] = value;
                     } else {
                         uint4 value{};
                         const auto* src = rows[local_row] + ROPE_OFFSET + (col - QUANT_DIMS)*2;
-                        if (is_token_valid[local_row]) {
-                            if ((reinterpret_cast<uintptr_t>(src) & 15) == 0)
-                                value = __ldg(reinterpret_cast<const uint4*>(src));
-                            else
-                                memcpy(&value, src, sizeof(value));
-                        }
+                        if (is_token_valid[local_row])
+                            value = __ldg(reinterpret_cast<const uint4*>(src));
                         rope[local_row] = value;
                     }
                 }
@@ -419,7 +411,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
     }
     __syncthreads();
 
-    if (warpgroup_idx < NUM_MATH_WARPGROUPS) {
+    if (warpgroup_idx == 0 || (NUM_MATH_WARPGROUPS == 2 && warpgroup_idx == 1)) {
         if constexpr (NUM_MATH_WARPGROUPS == 2) {
             // Budget all three warpgroups together: 2 * math_regs + producer_regs
             // is 504 registers per lane, below the SM's 512-register aggregate.
@@ -737,9 +729,9 @@ sparse_attn_decode_etap_kernel(__grid_constant__ const SparseAttnDecodeParams pa
     Kernel::devfunc(params, num_splits);
 }
 
-template<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE, int H, bool SPLIT>
+template<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE, int H, bool SPLIT, bool ALIGNED_KV = true>
 void launch_etap_decode(const SparseAttnDecodeParams& params, int num_splits) {
-    using Kernel = EtapDecodeKernel<MODEL_TYPE, EXTRA_MODEL_TYPE, H, SPLIT>;
+    using Kernel = EtapDecodeKernel<MODEL_TYPE, EXTRA_MODEL_TYPE, H, SPLIT, ALIGNED_KV>;
     auto kernel = &sparse_attn_decode_etap_kernel<Kernel>;
     constexpr size_t smem_size = sizeof(typename Kernel::SharedMemoryPlan);
     KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
@@ -750,6 +742,17 @@ void launch_etap_decode(const SparseAttnDecodeParams& params, int num_splits) {
 
 void run_etap_decode(const SparseAttnDecodeParams& params, int num_splits) {
     auto launch = [&]<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE, int H>() {
+        if constexpr (etap_decode_ctas_per_sm(MODEL_TYPE, H) == 2) {
+            const bool aligned = reinterpret_cast<uintptr_t>(params.kv) % 16 == 0
+                && params.stride_kv_block % 16 == 0
+                && (params.extra_kv == nullptr || (reinterpret_cast<uintptr_t>(params.extra_kv) % 16 == 0
+                    && params.stride_extra_kv_block % 16 == 0));
+            if (!aligned) {
+                if (num_splits > 1) launch_etap_decode<MODEL_TYPE, EXTRA_MODEL_TYPE, H, true, false>(params, num_splits);
+                else launch_etap_decode<MODEL_TYPE, EXTRA_MODEL_TYPE, H, false, false>(params, 1);
+                return;
+            }
+        }
         if (num_splits > 1) launch_etap_decode<MODEL_TYPE, EXTRA_MODEL_TYPE, H, true>(params, num_splits);
         else launch_etap_decode<MODEL_TYPE, EXTRA_MODEL_TYPE, H, false>(params, 1);
     };
