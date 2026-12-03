@@ -230,7 +230,12 @@ static __device__ __forceinline__ void load_kv_block(
         }
     }
 
-    if constexpr (NUM_MATH_WARPGROUPS == 2 || !ALIGNED_KV) plan.bar_k_free[buf][0].wait(phase);
+    if constexpr (NUM_MATH_WARPGROUPS == 1 && ALIGNED_KV) {
+        // Finish the previous tile's warp-local scale reads before reusing the buffer.
+        __syncwarp();
+    } else {
+        plan.bar_k_free[buf][0].wait(phase);
+    }
     // Scale groups are 128 / 64 / 32 / 16 elements for V3.2 / V4 / V4.1 FP8 / FP4.
     CUTE_UNROLL
     for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {

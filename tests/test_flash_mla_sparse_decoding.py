@@ -279,6 +279,58 @@ def _assert_small_heads_decode_close(actual, expected, label="out"):
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="SM90 legacy decode",
+)
+@pytest.mark.parametrize("heads", [64, 128])
+@pytest.mark.parametrize("extra_topk", [1, 63, 64, 65, 509, 512])
+@pytest.mark.parametrize("index_offset", [0, 1])
+@pytest.mark.parametrize("have_lengths", [False, True])
+@torch.inference_mode()
+def test_legacy_decode_index_alignment_and_tail(heads, extra_topk, index_offset, have_lengths):
+    """Index rows may start at 4-byte offsets and end inside a 64-token tile."""
+    p = RawTestParam(
+        b=4, h_q=heads, s_q=3, h_kv=1, s_kv=257, is_varlen=True,
+        topk=128, d_qk=512, block_size=69, enable_attn_sink=True,
+        extra_s_k=257, extra_topk=extra_topk, extra_block_size=61,
+        seed=42, num_runs=0,
+    ).to_test_param()
+    with torch.device("cuda"):
+        previous_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            t = lib.generate_testcase_for_decode(p)
+        finally:
+            torch.set_default_dtype(previous_dtype)
+        for scope in (t.kv_scope, t.extra_kv_scope):
+            indices = scope.indices_in_kvcache
+            # No padding after the final row, so memcheck can detect tail overreads.
+            storage = torch.empty(indices.numel() + index_offset, dtype=torch.int32)
+            scope.indices_in_kvcache = storage[index_offset:].view(indices.shape).copy_(indices)
+            if have_lengths:
+                width = indices.shape[-1]
+                scope.topk_length = torch.tensor(
+                    [0, min(1, width), min(65, width), width], dtype=torch.int32,
+                )
+                # Masked indices must never be used to load KV data.
+                mask = torch.arange(width).view(1, 1, -1) >= scope.topk_length.view(-1, 1, 1)
+                scope.indices_in_kvcache.masked_fill_(mask, 2**31 - 1)
+
+        meta, _ = flash_mla.get_mla_metadata()
+        actual = lib.run_flash_mla_decode(p, t, meta, None)
+        if have_lengths:
+            # The reference gathers before masking, so replace the poisoned indices after decoding.
+            for scope in (t.kv_scope, t.extra_kv_scope):
+                scope.indices_in_kvcache.masked_fill_(scope.indices_in_kvcache == 2**31 - 1, -1)
+        expected = ref.ref_sparse_attn_decode(p, t)
+        assert kk.check_is_allclose(
+            "out", actual[0], expected[0],
+            abs_tol=1e-3, rel_tol=2.01 / 128, cos_diff_tol=5e-6,
+        )
+        torch.testing.assert_close(actual[1], expected[1], atol=1e-5, rtol=8.01 / 65536)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="SM90 small-head decode",
 )
 @pytest.mark.parametrize("heads", [8, 16, 32])
