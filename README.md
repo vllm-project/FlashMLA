@@ -299,7 +299,7 @@ Support matrix:
 
 [1]: Here "MLA Mode" refers to the mode used for MLA calculation. MQA stands for Multi-Query Attention mode (i.e. `head_dim_k` = 576 (for DeepSeek V3/V3.1/V3.2) or 512 (for DeepSeek V4/V4.1) with `head_dim_v` = 512), while MHA stands for Multi-Head Attention mode (i.e. `head_dim_k` = 192 / 128 with `head_dim_v` = 128). For a detailed explanation of these modes, please refer to the appendix of [DeepSeek V3.2's Paper](https://github.com/deepseek-ai/DeepSeek-V3.2-Exp).
 
-[2] DeepSeek V4.1 sparse decoding supports 64/128 query heads on SM100 and 8/16/32 query heads through ETAP on SM90. Both support FP8 KV with optional FP4 extra KV.
+[2] Sparse Decoding for DeepSeek V4.1 is only available on SM100
 
 ## Installation
 

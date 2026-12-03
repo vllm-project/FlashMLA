@@ -7,8 +7,10 @@
 // Each V4.1 token stores [raw data, 1-byte scales], including the RoPE dims, so consecutive
 // tokens sit BYTES_PER_TOKEN apart ("interleaved"):
 //      fp8: 512 B e4m3 + 16 B ue8m0 = 528 B;  fp4: 256 B e2m1 + 32 B e4m3 = 288 B.
-// V3.2 stores [FP8 data, FP32 scales, BF16 RoPE] per token. V4 stores all raw rows
-// first and all scale rows afterwards in each page, with raw row stride TMA_K_STRIDE.
+// V3.2 and V4 instead keep `page_block_size` raw rows of TMA_K_STRIDE bytes at the start of a
+// page block and all the scale rows after them, so their raw data strides by TMA_K_STRIDE, not
+// by BYTES_PER_TOKEN. Upstream dropped those two formats in the 2026.09.30 release; the kernels
+// that read them are kept under cuda_kernels/legacy/, and no kernel reads both layouts.
 // See tests/quant.py for the quantization and dequantization of each.
 template<ModelType MT>
 struct KVCacheFormat {

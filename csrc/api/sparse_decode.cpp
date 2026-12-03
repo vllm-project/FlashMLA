@@ -171,7 +171,7 @@ public:
     DecodeImplMeta get_meta(int h_q, int s_q) override {
         Arch arch = Arch();
         return {
-            std::max(arch.num_sms / s_q / (h_q / 64), 1),
+            std::max(arch.num_sms / s_q / (h_q/64), 1),
             5,
             64
         };
@@ -368,8 +368,8 @@ protected:
 
 namespace {
 
-// Select the implementation independently of tensor validation and buffer setup.
-// V4.1 uses the current SM100 kernels; V3.2 / V4 and all SM90 kernels are legacy.
+// Pick the implementation. V4.1 runs on the current kernels; V3.2 / V4 and everything on
+// SM90 run on the ones kept under cuda_kernels/legacy/.
 std::unique_ptr<DecodeImplBase> make_decode_impl(const Arch& arch, int h_q, int d_qk, ModelType model_type) {
     const bool is_v41 = model_type == ModelType::V41;
     if (arch.is_sm90a()) return std::make_unique<Decode_Sm90_Impl>();
@@ -553,8 +553,8 @@ sparse_attn_decode_interface(
                         "SM90 small-head sparse decode requires V3.2, V4 or V4.1 FP8 KV cache");
     }
 
-    // The scheduled SM90 kernels and the preserved NVFP4 kernel always use
-    // split metadata. ETAP small-head decode chooses its own splits below.
+    // Split-KV only pays off when a request has enough work, but the SM90 kernels and the
+    // preserved NVFP4 kernel have no unsplit path and always consume the split metadata.
     bool must_split_kv = arch.is_sm90a() || model_type == ModelType::V32_NVFP4_FP8ROPE;
     bool enable_split_kv = must_split_kv || (!enable_batch_invariant && !(topk + extra_topk <= 640));
 

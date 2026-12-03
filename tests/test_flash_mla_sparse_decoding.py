@@ -24,7 +24,7 @@ Generate testcase for unit test
 """
 
 def gen_testcase() -> List[RawTestParam]:
-    # The 64/128-head V4.1 cases below require SM100f.
+    # The DeepSeek-V4.1 KV cache formats (V41 / V41_FP4) are only supported on SM100f
     supports_v41 = torch.cuda.get_device_capability()[0] >= 10
     correctness_cases = []
     corner_cases = []
