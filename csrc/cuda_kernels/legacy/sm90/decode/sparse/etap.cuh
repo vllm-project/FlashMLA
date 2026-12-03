@@ -21,17 +21,10 @@ using namespace cute;
 //   S^T [64 keys x H] = K Q^T,    O^T [512 x H] = V^T P^T
 // V is the first 512 dims of every KV row, so for D_QK = 576 the trailing RoPE
 // tile only enters the QK GEMM.
-// Adapted from the BF16 prefill ETAP pipeline. WG2 gathers paged FP8/FP4 KV and
-// dequantizes into the two swizzled BF16 buffers. SplitKV partitions the sparse
-// key tiles; partial outputs and log2 LSE stay FP32 for the shared combine kernel.
-// A persistent CTA walks over queries. WG2 gathers Q and the 64-key KV blocks;
-// block b of a query goes to buffer b%2, which belongs to math warpgroup b%2.
-// Each math warpgroup runs its own online softmax over its blocks into a full
-// O^T, so the two warpgroups do not wait for each other inside the loop; their
-// partial results are merged in the epilogue. Softmax statistics are per head,
-// i.e. per column of S^T: the column max is reduced across the 4 warps of a
-// warpgroup for every block, while the column sums are kept per thread and
-// reduced only in the epilogue.
+// One producer gathers and dequantizes paged KV. Each math warpgroup owns
+// a KV buffer and an online softmax state; two groups merge in the epilogue.
+// V4 with eight heads uses one math group so two CTAs can reside on each SM.
+// SplitKV keeps partial outputs and log2 LSE in FP32 for the shared combine.
 template<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE, int H, bool SPLIT>
 struct EtapDecodeKernel {
 
@@ -47,7 +40,10 @@ static constexpr int NUM_KTILES = D_QK/64;         // 64-element tiles along d_q
 static constexpr int HALF_KTILES = NUM_KTILES/2;   // Tiles in the first half of a KV buffer; the
                                                    // second half also holds the trailing RoPE tile.
 static constexpr int B_TOPK = 64;
-static constexpr int NUM_THREADS = 128*3;
+static constexpr int CTAS_PER_SM = etap_decode_ctas_per_sm(MODEL_TYPE, H);
+static constexpr int NUM_MATH_WARPGROUPS = 2 / CTAS_PER_SM;
+static constexpr int NUM_THREADS = 128*(NUM_MATH_WARPGROUPS + 1);
+static constexpr int OUTPUT_DIMS = D_V / NUM_MATH_WARPGROUPS;
 static constexpr float MAX_INIT_VAL = -1e30;
 static constexpr int NUM_COLS = H/4;      // Head columns held by each thread of a 64xH accumulator
 static constexpr int O_LD = D_V + 8;      // Padded row stride of the output staging tile
@@ -80,27 +76,27 @@ using SmemLayoutPTransposed = decltype(composition(
     Layout<Shape<Int<B_TOPK>, Int<H>>, Stride<Int<H>, _1>>{}
 ));
 // O [head][dim] with a padded row stride, viewed as (dim, head)
-using SmemLayoutOTransposed = Layout<Shape<Int<D_V/2>, Int<H>>, Stride<_1, Int<O_LD>>>;
+using SmemLayoutOTransposed = Layout<Shape<Int<OUTPUT_DIMS>, Int<H>>, Stride<_1, Int<O_LD>>>;
 
 // fp32 elements of half of a warpgroup's O^T accumulator
 static constexpr int HALF_O = D_V/2*H/128;
 
 struct SharedMemoryPlan {
     array_aligned<bf16, cosize_v<SmemLayoutQ>, 1024> q;
-    array_aligned<bf16, cosize_v<SmemLayoutK>, 1024> k[2];
-    array_aligned<bf16, cosize_v<SmemLayoutP>, 1024> p[2];
+    array_aligned<bf16, cosize_v<SmemLayoutK>, 1024> k[NUM_MATH_WARPGROUPS];
+    array_aligned<bf16, cosize_v<SmemLayoutP>, 1024> p[NUM_MATH_WARPGROUPS];
     union {
         float exchange[HALF_O*128];     // Half of a partial O^T, indexed [elem][thread]
         bf16 o[H*O_LD];
     } epilogue;
-    float col_max[2][4][H];             // Per-warp column max of the current block, [WG][warp][head]
-    float col_sum[2][4][H], final_max[2][H];
-    bool is_kv_valid[2][B_TOPK];
-    __nv_bfloat16 scales[2][B_TOPK][SCALE_SLOTS];
+    float col_max[NUM_MATH_WARPGROUPS][4][H];             // Per-warp column max of the current block, [WG][warp][head]
+    float col_sum[NUM_MATH_WARPGROUPS][4][H], final_max[NUM_MATH_WARPGROUPS][H];
+    bool is_kv_valid[NUM_MATH_WARPGROUPS][B_TOPK];
+    __nv_bfloat16 scales[NUM_MATH_WARPGROUPS][B_TOPK][SCALE_SLOTS];
     // [buffer][half]: half 0 / 1 holds value dims [0, 256) / [256, 512)
-    transac_bar_t bar_q_ready, bar_q_free, bar_k_ready[2][2], bar_k_free[2][2], bar_is_kv_valid_ready[2], bar_epilogue;
+    transac_bar_t bar_q_ready, bar_q_free, bar_k_ready[NUM_MATH_WARPGROUPS][2], bar_k_free[NUM_MATH_WARPGROUPS][2], bar_is_kv_valid_ready[NUM_MATH_WARPGROUPS], bar_epilogue;
 };
-static_assert(sizeof(SharedMemoryPlan::k[0]) == B_TOPK*D_QK*sizeof(bf16));    // The producer addresses k[1] from k[0]
+static_assert(sizeof(SharedMemoryPlan::k[0]) == B_TOPK*D_QK*sizeof(bf16));
 
 // Tiles of the first ([0, HALF_KTILES)) and second ([HALF_KTILES, NUM_KTILES)) half of a
 // KV buffer. The math warpgroup releases each half after the matching half of the PV,
@@ -130,9 +126,13 @@ enum NamedBarriers : uint32_t {
 static __device__ __forceinline__ void sync_epilogue(SharedMemoryPlan& plan, int& phase) {
     // A phase-tracked barrier orders both directions of the exchange and its
     // reuse as output staging, including across persistent query iterations.
-    plan.bar_epilogue.arrive();
-    plan.bar_epilogue.wait(phase);
-    phase ^= 1;
+    if constexpr (NUM_MATH_WARPGROUPS == 1) {
+        NamedBarrier(128, NamedBarriers::wg0_sync).arrive_and_wait_unaligned();
+    } else {
+        plan.bar_epilogue.arrive();
+        plan.bar_epilogue.wait(phase);
+        phase ^= 1;
+    }
 }
 
 // Head column of the s-th column slot of this thread in a 64xH accumulator
@@ -231,7 +231,7 @@ static __device__ __forceinline__ void load_kv_block(
         }
     }
 
-    plan.bar_k_free[buf][0].wait(phase);
+    if constexpr (NUM_MATH_WARPGROUPS == 2) plan.bar_k_free[buf][0].wait(phase);
     // Scale groups are 128 / 64 / 32 / 16 elements for V3.2 / V4 / V4.1 FP8 / FP4.
     CUTE_UNROLL
     for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
@@ -263,66 +263,119 @@ static __device__ __forceinline__ void load_kv_block(
 
     CUTE_UNROLL
     for (int half = 0; half < 2; ++half) {
-        if (half == 1) plan.bar_k_free[buf][half].wait(phase);
-        // Stage each packed tile inside its larger BF16 destination.
-        // This avoids a separate raw buffer, which would exceed SM90's
-        // shared-memory budget for H=32, D=576.
-        CUTE_UNROLL
-        for (int tile_idx = k_half_begin(half); tile_idx < k_half_end(half); ++tile_idx) {
+        if constexpr (NUM_MATH_WARPGROUPS == 1) {
+            uint2 raw[HALF_KTILES][NUM_ROWS_PER_GROUP];
+            uint4 rope[NUM_ROWS_PER_GROUP];
             CUTE_UNROLL
-            for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
-                const int row = local_row*NUM_GROUPS + group_idx;
-                const int col = tile_idx*64 + idx_in_group*8;
-                const bool valid = is_token_valid[local_row];
-                if (col < QUANT_DIMS) {
-                    auto* dst = reinterpret_cast<uint8_t*>(plan.k[buf].data() + tile_idx*B_TOPK*64) + row*RAW_ROW_BYTES + idx_in_group*PACKED_BYTES;
-                    const auto* src = rows[local_row] + col / (F::IS_FP4 ? 2 : 1);
-                    if ((reinterpret_cast<uintptr_t>(src) & (PACKED_BYTES - 1)) == 0) {
-                        asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;" ::
-                            "r"(cute::cast_smem_ptr_to_uint(dst)), "l"(src), "n"(PACKED_BYTES), "r"(valid ? PACKED_BYTES : 0));
-                    } else {
-                        using Raw = std::conditional_t<F::IS_FP4, uint32_t, uint64_t>;
-                        Raw raw = 0;
-                        if (valid) memcpy(&raw, src, sizeof(raw));
-                        *reinterpret_cast<Raw*>(dst) = raw;
-                    }
-                } else {
-                    auto* dst = my_sKV_base + buf*B_TOPK*D_QK + tile_idx*B_TOPK*64 + local_row*NUM_GROUPS*64;
-                    const auto* src = rows[local_row] + ROPE_OFFSET + (col - QUANT_DIMS)*2;
-                    if ((reinterpret_cast<uintptr_t>(src) & 15) == 0) {
-                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
-                            "r"(cute::cast_smem_ptr_to_uint(dst)), "l"(src), "r"(valid ? 16 : 0));
+            for (int tile_idx = k_half_begin(half); tile_idx < k_half_end(half); ++tile_idx) {
+                CUTE_UNROLL
+                for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
+                    const int col = tile_idx*64 + idx_in_group*8;
+                    if (col < QUANT_DIMS) {
+                        uint2 value{};
+                        const auto* src = rows[local_row] + col;
+                        if (is_token_valid[local_row]) {
+                            if ((reinterpret_cast<uintptr_t>(src) & 7) == 0)
+                                value = __ldg(reinterpret_cast<const uint2*>(src));
+                            else
+                                memcpy(&value, src, sizeof(value));
+                        }
+                        raw[tile_idx - k_half_begin(half)][local_row] = value;
                     } else {
                         uint4 value{};
-                        if (valid) memcpy(&value, src, sizeof(value));
-                        *reinterpret_cast<uint4*>(dst) = value;
+                        const auto* src = rows[local_row] + ROPE_OFFSET + (col - QUANT_DIMS)*2;
+                        if (is_token_valid[local_row]) {
+                            if ((reinterpret_cast<uintptr_t>(src) & 15) == 0)
+                                value = __ldg(reinterpret_cast<const uint4*>(src));
+                            else
+                                memcpy(&value, src, sizeof(value));
+                        }
+                        rope[local_row] = value;
                     }
                 }
             }
-        }
-        asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
-        NamedBarrier(128, NamedBarriers::producer_sync).arrive_and_wait_unaligned();
-        CUTE_UNROLL
-        for (int tile_idx = k_half_begin(half); tile_idx < k_half_end(half); ++tile_idx) {
-            if (tile_idx*64 < QUANT_DIMS) {
-                bf16x8 values[NUM_ROWS_PER_GROUP];
+            // Prefetch before waiting for the consumer; each scale group is
+            // contained in one warp, so scale exchange needs only a warp sync.
+            plan.bar_k_free[buf][half].wait(phase);
+            __syncwarp();
+            CUTE_UNROLL
+            for (int tile_idx = k_half_begin(half); tile_idx < k_half_end(half); ++tile_idx) {
+                CUTE_UNROLL
+                for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
+                    auto* dst = my_sKV_base + tile_idx*B_TOPK*64 + local_row*NUM_GROUPS*64;
+                    if (tile_idx*64 < QUANT_DIMS) {
+                        const int row = local_row*NUM_GROUPS + group_idx;
+                        const auto scale = plan.scales[buf][row][tile_idx*64 / F::QUANT_TILE_SIZE];
+                        const auto& word = raw[tile_idx - k_half_begin(half)][local_row];
+                        bf16x8 value = cvt_fp8x8_bf16x8(*reinterpret_cast<const fp8x8*>(&word), __bfloat162bfloat162(scale));
+                        *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(&value);
+                    } else {
+                        *reinterpret_cast<uint4*>(dst) = rope[local_row];
+                    }
+                }
+            }
+        } else {
+            if (half == 1) plan.bar_k_free[buf][half].wait(phase);
+            // Stage each packed tile inside its larger BF16 destination.
+            // This avoids a separate raw buffer, which would exceed SM90's
+            // shared-memory budget for H=32, D=576.
+            CUTE_UNROLL
+            for (int tile_idx = k_half_begin(half); tile_idx < k_half_end(half); ++tile_idx) {
                 CUTE_UNROLL
                 for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
                     const int row = local_row*NUM_GROUPS + group_idx;
-                    const auto* src = reinterpret_cast<const uint8_t*>(plan.k[buf].data() + tile_idx*B_TOPK*64) + row*RAW_ROW_BYTES + idx_in_group*PACKED_BYTES;
-                    const auto scale = plan.scales[buf][row][(tile_idx*64 + idx_in_group*8) / F::QUANT_TILE_SIZE];
-                    if constexpr (F::IS_FP4)
-                        values[local_row] = cvt_fp4x8_bf16x8(*reinterpret_cast<const uint32_t*>(src), __bfloat162bfloat162(scale));
-                    else
-                        values[local_row] = cvt_fp8x8_bf16x8(*reinterpret_cast<const fp8x8*>(src), __bfloat162bfloat162(scale));
+                    const int col = tile_idx*64 + idx_in_group*8;
+                    const bool valid = is_token_valid[local_row];
+                    if (col < QUANT_DIMS) {
+                        auto* dst = reinterpret_cast<uint8_t*>(plan.k[buf].data() + tile_idx*B_TOPK*64) + row*RAW_ROW_BYTES + idx_in_group*PACKED_BYTES;
+                        const auto* src = rows[local_row] + col / (F::IS_FP4 ? 2 : 1);
+                        if ((reinterpret_cast<uintptr_t>(src) & (PACKED_BYTES - 1)) == 0) {
+                            asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;" ::
+                                "r"(cute::cast_smem_ptr_to_uint(dst)), "l"(src), "n"(PACKED_BYTES), "r"(valid ? PACKED_BYTES : 0));
+                        } else {
+                            using Raw = std::conditional_t<F::IS_FP4, uint32_t, uint64_t>;
+                            Raw raw = 0;
+                            if (valid) memcpy(&raw, src, sizeof(raw));
+                            *reinterpret_cast<Raw*>(dst) = raw;
+                        }
+                    } else {
+                        auto* dst = my_sKV_base + buf*B_TOPK*D_QK + tile_idx*B_TOPK*64 + local_row*NUM_GROUPS*64;
+                        const auto* src = rows[local_row] + ROPE_OFFSET + (col - QUANT_DIMS)*2;
+                        if ((reinterpret_cast<uintptr_t>(src) & 15) == 0) {
+                            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+                                "r"(cute::cast_smem_ptr_to_uint(dst)), "l"(src), "r"(valid ? 16 : 0));
+                        } else {
+                            uint4 value{};
+                            if (valid) memcpy(&value, src, sizeof(value));
+                            *reinterpret_cast<uint4*>(dst) = value;
+                        }
+                    }
                 }
-                // Every producer must finish reading the packed tile
-                // before any lane overwrites it with the larger BF16 tile.
-                NamedBarrier(128, NamedBarriers::producer_sync).arrive_and_wait_unaligned();
-                CUTE_UNROLL
-                for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
-                    auto* dst = my_sKV_base + buf*B_TOPK*D_QK + tile_idx*B_TOPK*64 + local_row*NUM_GROUPS*64;
-                    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(&values[local_row]);
+            }
+            asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+            NamedBarrier(128, NamedBarriers::producer_sync).arrive_and_wait_unaligned();
+            CUTE_UNROLL
+            for (int tile_idx = k_half_begin(half); tile_idx < k_half_end(half); ++tile_idx) {
+                if (tile_idx*64 < QUANT_DIMS) {
+                    bf16x8 values[NUM_ROWS_PER_GROUP];
+                    CUTE_UNROLL
+                    for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
+                        const int row = local_row*NUM_GROUPS + group_idx;
+                        const auto* src = reinterpret_cast<const uint8_t*>(plan.k[buf].data() + tile_idx*B_TOPK*64) + row*RAW_ROW_BYTES + idx_in_group*PACKED_BYTES;
+                        const auto scale = plan.scales[buf][row][(tile_idx*64 + idx_in_group*8) / F::QUANT_TILE_SIZE];
+                        if constexpr (F::IS_FP4)
+                            values[local_row] = cvt_fp4x8_bf16x8(*reinterpret_cast<const uint32_t*>(src), __bfloat162bfloat162(scale));
+                        else
+                            values[local_row] = cvt_fp8x8_bf16x8(*reinterpret_cast<const fp8x8*>(src), __bfloat162bfloat162(scale));
+                    }
+                    // Every producer must finish reading the packed tile
+                    // before any lane overwrites it with the larger BF16 tile.
+                    NamedBarrier(128, NamedBarriers::producer_sync).arrive_and_wait_unaligned();
+                    CUTE_UNROLL
+                    for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
+                        auto* dst = my_sKV_base + buf*B_TOPK*D_QK + tile_idx*B_TOPK*64 + local_row*NUM_GROUPS*64;
+                        *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(&values[local_row]);
+                    }
                 }
             }
         }
@@ -351,7 +404,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
 
     if (warp_idx == 0 && elect_one_sync()) {
         CUTE_UNROLL
-        for (int buf = 0; buf < 2; ++buf) {
+        for (int buf = 0; buf < NUM_MATH_WARPGROUPS; ++buf) {
             CUTE_UNROLL
             for (int half = 0; half < 2; ++half) {
                 plan.bar_k_ready[buf][half].init(128);
@@ -360,18 +413,20 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
             plan.bar_is_kv_valid_ready[buf].init(16);
         }
         plan.bar_q_ready.init(128);
-        plan.bar_q_free.init(256);
-        plan.bar_epilogue.init(256);
+        plan.bar_q_free.init(128*NUM_MATH_WARPGROUPS);
+        plan.bar_epilogue.init(128*NUM_MATH_WARPGROUPS);
         fence_barrier_init();
     }
     __syncthreads();
 
-    if (warpgroup_idx == 0 || warpgroup_idx == 1) {
-        // Budget all three warpgroups together: 2 * math_regs + producer_regs
-        // is 504 registers per lane, below the SM's 512-register aggregate.
-        if constexpr (H == 32) cutlass::arch::warpgroup_reg_alloc<200>();
-        else if constexpr (H == 8) cutlass::arch::warpgroup_reg_alloc<192>();
-        else cutlass::arch::warpgroup_reg_dealloc<160>();
+    if (warpgroup_idx < NUM_MATH_WARPGROUPS) {
+        if constexpr (NUM_MATH_WARPGROUPS == 2) {
+            // Budget all three warpgroups together: 2 * math_regs + producer_regs
+            // is 504 registers per lane, below the SM's 512-register aggregate.
+            if constexpr (H == 32) cutlass::arch::warpgroup_reg_alloc<200>();
+            else if constexpr (H == 8) cutlass::arch::warpgroup_reg_alloc<192>();
+            else cutlass::arch::warpgroup_reg_dealloc<160>();
+        }
         const int lane_idx = threadIdx.x % 32;
         const int warp_in_wg = idx_in_warpgroup / 32;
         const int row0 = get_AorC_row_idx(0, idx_in_warpgroup);
@@ -411,7 +466,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
                 plan.bar_q_free.arrive();
 
             CUTE_NO_UNROLL
-            for (int block_idx = warpgroup_idx; block_idx < num_blocks; block_idx += 2) {
+            for (int block_idx = warpgroup_idx; block_idx < num_blocks; block_idx += NUM_MATH_WARPGROUPS) {
                 // S^T = K Q^T
                 CUTE_UNROLL
                 for (int half = 0; half < 2; ++half) {
@@ -425,7 +480,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
                 }
                 warpgroup_commit_batch();
                 warpgroup_wait<0>();
-                if (block_idx + 2 >= num_blocks)
+                if (block_idx + NUM_MATH_WARPGROUPS >= num_blocks)
                     plan.bar_q_free.arrive();
 
                 // Mask invalid keys (rows), scale, and reduce the column max over the 4 warps
@@ -516,15 +571,17 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
             CUTE_UNROLL
             for (int s = 0; s < NUM_COLS; ++s) {
                 const int head = get_col(s, idx_in_warpgroup);
-                const float m0 = plan.final_max[0][head], m1 = plan.final_max[1][head];
+                const float m0 = plan.final_max[0][head];
+                const float m1 = NUM_MATH_WARPGROUPS == 2 ? plan.final_max[1][head] : m0;
                 const float m = max(m0, m1);
                 float l0 = 0.0f, l1 = 0.0f;
                 CUTE_UNROLL
                 for (int w = 0; w < 4; ++w) {
                     l0 += plan.col_sum[0][w][head];
-                    l1 += plan.col_sum[1][w][head];
+                    if constexpr (NUM_MATH_WARPGROUPS == 2) l1 += plan.col_sum[1][w][head];
                 }
-                const float scale0 = exp2f(m0 - m), scale1 = exp2f(m1 - m);
+                const float scale0 = NUM_MATH_WARPGROUPS == 2 ? exp2f(m0 - m) : 1.f;
+                const float scale1 = NUM_MATH_WARPGROUPS == 2 ? exp2f(m1 - m) : 0.f;
                 const float l = l0*scale0 + l1*scale1;
                 float attn_sink = SPLIT || params.attn_sink == nullptr ? -CUDART_INF_F : params.attn_sink[head]*CUDART_L2E_F;
                 float scale_factor = l == 0.0f ? 0.0f : 1.0f / (l + exp2f(attn_sink - m));    // The output should be 0 whatever attn_sink is
@@ -540,50 +597,53 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
                 }
             }
 
-            // Warpgroup w keeps the value dims [w*256, w*256+256). The other half of
-            // each partial O^T is handed over through the exchange buffer, in
-            // accumulator order so that the thread with the same index reads it: WG1
-            // writes first, then each WG0 thread reads its slots and refills them.
-            float* exchange = plan.epilogue.exchange;
             using OutputType = std::conditional_t<SPLIT, float, bf16>;
-            auto rOb = make_fragment_like<OutputType>(partition_fragment_C(TiledMMA_PV{}, Shape<Int<D_V/2>, Int<H>>{}));
-            auto put_peer_half = [&](auto wg) {
-                constexpr int WG = decltype(wg)::value;
+            auto rOb = make_fragment_like<OutputType>(partition_fragment_C(TiledMMA_PV{}, Shape<Int<OUTPUT_DIMS>, Int<H>>{}));
+            if constexpr (NUM_MATH_WARPGROUPS == 1) {
                 CUTE_UNROLL
-                for (int i = 0; i < HALF_O; i += 2) {
-                    *reinterpret_cast<float2*>(&exchange[(i/2*128 + idx_in_warpgroup)*2]) =
-                        make_float2(rO((WG^1)*HALF_O + i)*own_factors[get_col_slot(i)], rO((WG^1)*HALF_O + i + 1)*own_factors[get_col_slot(i+1)]);
+                for (int i = 0; i < size(rOb); ++i)
+                    rOb(i) = (OutputType)(rO(i)*own_factors[get_col_slot(i)]);
+            } else {
+                // Each warpgroup keeps half the output and exchanges its peer's half.
+                float* exchange = plan.epilogue.exchange;
+                auto put_peer_half = [&](auto wg) {
+                    constexpr int WG = decltype(wg)::value;
+                    CUTE_UNROLL
+                    for (int i = 0; i < HALF_O; i += 2) {
+                        *reinterpret_cast<float2*>(&exchange[(i/2*128 + idx_in_warpgroup)*2]) =
+                            make_float2(rO((WG^1)*HALF_O + i)*own_factors[get_col_slot(i)], rO((WG^1)*HALF_O + i + 1)*own_factors[get_col_slot(i+1)]);
+                    }
+                };
+                auto merge_own_half = [&](auto wg) {
+                    constexpr int WG = decltype(wg)::value;
+                    CUTE_UNROLL
+                    for (int i = 0; i < HALF_O; i += 2) {
+                        float2 peer = *reinterpret_cast<const float2*>(&exchange[(i/2*128 + idx_in_warpgroup)*2]);
+                        rOb(i) = (OutputType)(rO(WG*HALF_O + i)*own_factors[get_col_slot(i)] + peer.x);
+                        rOb(i+1) = (OutputType)(rO(WG*HALF_O + i + 1)*own_factors[get_col_slot(i+1)] + peer.y);
+                    }
+                };
+                if (warpgroup_idx == 1)
+                    put_peer_half(Int<1>{});
+                sync_epilogue(plan, epilogue_phase);
+                if (warpgroup_idx == 0) {
+                    merge_own_half(Int<0>{});
+                    put_peer_half(Int<0>{});
                 }
-            };
-            auto merge_own_half = [&](auto wg) {
-                constexpr int WG = decltype(wg)::value;
-                CUTE_UNROLL
-                for (int i = 0; i < HALF_O; i += 2) {
-                    float2 peer = *reinterpret_cast<const float2*>(&exchange[(i/2*128 + idx_in_warpgroup)*2]);
-                    rOb(i) = (OutputType)(rO(WG*HALF_O + i)*own_factors[get_col_slot(i)] + peer.x);
-                    rOb(i+1) = (OutputType)(rO(WG*HALF_O + i + 1)*own_factors[get_col_slot(i+1)] + peer.y);
-                }
-            };
-            if (warpgroup_idx == 1)
-                put_peer_half(Int<1>{});
-            sync_epilogue(plan, epilogue_phase);
-            if (warpgroup_idx == 0) {
-                merge_own_half(Int<0>{});
-                put_peer_half(Int<0>{});
+                sync_epilogue(plan, epilogue_phase);
+                if (warpgroup_idx == 1)
+                    merge_own_half(Int<1>{});
+                sync_epilogue(plan, epilogue_phase);
             }
-            sync_epilogue(plan, epilogue_phase);
-            if (warpgroup_idx == 1)
-                merge_own_half(Int<1>{});
-            sync_epilogue(plan, epilogue_phase);
 
             if constexpr (SPLIT) {
                 // Keep partial outputs in FP32. A BF16 staging conversion here would
                 // add another rounding before SplitKV combines the partial results.
                 auto coords = TiledMMA_PV{}.get_slice(idx_in_warpgroup).partition_C(
-                    make_identity_tensor(Shape<Int<D_V/2>, Int<H>>{}));
+                    make_identity_tensor(Shape<Int<OUTPUT_DIMS>, Int<H>>{}));
                 CUTE_UNROLL
                 for (int i = 0; i < size(rOb); ++i) {
-                    const int dim = warpgroup_idx*(D_V/2) + get<0>(coords(i));
+                    const int dim = warpgroup_idx*OUTPUT_DIMS + get<0>(coords(i));
                     const int head = get<1>(coords(i));
                     params.o_accum[int64_t(split)*params.stride_o_accum_split + seq*params.stride_o_accum_s_q
                         + head*params.stride_o_accum_h_q + dim] = rOb(i);
@@ -591,7 +651,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
             } else {
                 // O^T -> sO [head][dim], reusing the exchange buffer
                 {
-                    Tensor sOt = make_tensor(make_smem_ptr(plan.epilogue.o + warpgroup_idx*(D_V/2)), SmemLayoutOTransposed{});
+                    Tensor sOt = make_tensor(make_smem_ptr(plan.epilogue.o + warpgroup_idx*OUTPUT_DIMS), SmemLayoutOTransposed{});
                     auto r2s_copy = make_tiled_copy_C(Copy_Atom<STSM_T, bf16>{}, TiledMMA_PV{});
                     ThrCopy thr_copy = r2s_copy.get_slice(idx_in_warpgroup);
                     cute::copy(r2s_copy, thr_copy.retile_S(rOb), thr_copy.partition_D(sOt));
@@ -605,13 +665,13 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
                 const bf16* sO = plan.epilogue.o;
                 const int64_t out_row = int64_t(batch)*params.stride_o_b + int64_t(seq)*params.stride_o_s_q;
                 if ((reinterpret_cast<uintptr_t>(params.out) & 15) == 0 && params.stride_o_b % 8 == 0 && params.stride_o_s_q % 8 == 0 && params.stride_o_h_q % 8 == 0) {
-                    for (int i = threadIdx.x; i < H*(D_V/8); i += 256) {
+                    for (int i = threadIdx.x; i < H*(D_V/8); i += 128*NUM_MATH_WARPGROUPS) {
                         int head = i / (D_V/8), col = (i % (D_V/8))*8;
                         *reinterpret_cast<uint4*>(params.out + out_row + (int64_t)head*params.stride_o_h_q + col) =
                             *reinterpret_cast<const uint4*>(sO + head*O_LD + col);
                     }
                 } else {
-                    for (int i = threadIdx.x; i < H*D_V; i += 256) {
+                    for (int i = threadIdx.x; i < H*D_V; i += 128*NUM_MATH_WARPGROUPS) {
                         int head = i / D_V, col = i % D_V;
                         params.out[out_row + (int64_t)head*params.stride_o_h_q + col] = sO[head*O_LD + col];
                     }
@@ -620,11 +680,13 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
         }
     } else {
         // Producer warpgroup
-        if constexpr (H == 32) cutlass::arch::warpgroup_reg_dealloc<104>();
-        else if constexpr (H == 8) cutlass::arch::warpgroup_reg_dealloc<120>();
-        else cutlass::arch::warpgroup_reg_alloc<184>();
+        if constexpr (NUM_MATH_WARPGROUPS == 2) {
+            if constexpr (H == 32) cutlass::arch::warpgroup_reg_dealloc<104>();
+            else if constexpr (H == 8) cutlass::arch::warpgroup_reg_dealloc<120>();
+            else cutlass::arch::warpgroup_reg_alloc<184>();
+        }
 
-        int free_phases = 0b11;    // Bit b: the phase to wait on bar_k_free[b][*]
+        int free_phases = (1 << NUM_MATH_WARPGROUPS) - 1;    // Bit b: the phase to wait on bar_k_free[b][*]
         int q_free_phase = 0;
         bool is_first_query = true;
 
@@ -634,7 +696,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
             const int first_tile = tile_begin(params, s_q_idx, num_splits);
             const int num_blocks = num_tiles(params, s_q_idx, num_splits);
 
-            // Q is free once both math warpgroups have issued their last QK of the previous query
+            // Q is free once all math warpgroups have issued their last QK of the previous query
             if (!is_first_query) {
                 plan.bar_q_free.wait(q_free_phase);
                 q_free_phase ^= 1;
@@ -644,7 +706,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
 
             CUTE_NO_UNROLL
             for (int block_idx = 0; block_idx < num_blocks; ++block_idx) {
-                const int buf = block_idx & 1;
+                const int buf = block_idx % NUM_MATH_WARPGROUPS;
                 const int tile = first_tile + block_idx;
                 const bool extra = tile >= main_tiles;
                 const int rel_tile = tile - (extra ? main_tiles : 0);
@@ -670,7 +732,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
 };
 
 template<typename Kernel>
-__global__ void __launch_bounds__(Kernel::NUM_THREADS, 1, 1)
+__global__ void __launch_bounds__(Kernel::NUM_THREADS, Kernel::CTAS_PER_SM, 1)
 sparse_attn_decode_etap_kernel(__grid_constant__ const SparseAttnDecodeParams params, int num_splits) {
     Kernel::devfunc(params, num_splits);
 }
@@ -681,7 +743,7 @@ void launch_etap_decode(const SparseAttnDecodeParams& params, int num_splits) {
     auto kernel = &sparse_attn_decode_etap_kernel<Kernel>;
     constexpr size_t smem_size = sizeof(typename Kernel::SharedMemoryPlan);
     KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    const int query_ctas = std::min(params.b * params.s_q, (params.num_sm + num_splits - 1) / num_splits);
+    const int query_ctas = std::min(params.b * params.s_q, (params.num_sm*Kernel::CTAS_PER_SM + num_splits - 1) / num_splits);
     kernel<<<dim3(query_ctas, num_splits), Kernel::NUM_THREADS, smem_size, params.stream>>>(params, num_splits);
     KU_CHECK_KERNEL_LAUNCH();
 }

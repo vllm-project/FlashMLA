@@ -273,13 +273,20 @@ def test_small_heads_decode_preserves_sparse_attention(heads, layout, extra_layo
         torch.set_default_dtype(torch.bfloat16)
         try:
             persistent = case.startswith("persistent")
+            persistent_batch = (
+                2 * torch.cuda.get_device_properties("cuda").multi_processor_count + 1
+            )
             extra = extra_layout is not None or case in ("extra", "persistent_extra", "persistent_split")
             lengths = case in ("length", "extra", "invariant", "persistent_length")
             p = RawTestParam(
                 b=(
                     4
                     if case == "persistent_split"
-                    else (16 if case == "persistent_multiquery" else 128)
+                    else (
+                        persistent_batch // 3 + 1
+                        if case == "persistent_multiquery"
+                        else persistent_batch
+                    )
                 )
                 if persistent
                 else (64 if case == "unsplit" else 2),
