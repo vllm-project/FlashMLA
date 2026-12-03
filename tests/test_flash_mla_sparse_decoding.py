@@ -228,6 +228,55 @@ class Result:
 _counter = kk.Counter()
 
 
+def _small_heads_decode_params(heads, layout, extra_layout, case):
+    persistent = case.startswith("persistent")
+    if persistent:
+        b = 2 * torch.cuda.get_device_properties("cuda").multi_processor_count + 1
+        s_q = 1
+        if case == "persistent_split":
+            b = 4
+        elif case == "persistent_multiquery":
+            s_q = 3
+            b = b // s_q + 1
+    elif case == "unsplit":
+        b, s_q = 64, 1
+    else:
+        b, s_q = 2, 3
+
+    extra = extra_layout is not None or case in ("extra", "persistent_extra", "persistent_split")
+    lengths = case in ("length", "extra", "invariant", "persistent_length")
+    return RawTestParam(
+        b=b,
+        h_q=heads,
+        s_q=s_q,
+        h_kv=1,
+        s_kv=257,
+        is_varlen=True,
+        topk=127 if case == "extra" else 128,
+        d_qk=layout.get_meta()[0],
+        block_size=64 if persistent else 69,
+        have_topk_length=lengths,
+        enable_attn_sink=case != "plain",
+        is_all_indices_invalid=case in ("empty", "persistent_empty", "persistent_invalid"),
+        extra_s_k=257 if extra else None,
+        extra_topk=(512 if persistent else 509) if extra else None,
+        extra_block_size=(64 if persistent else 61) if extra else None,
+        have_extra_topk_length=extra and lengths,
+        kvcache_layout=layout,
+        extra_kvcache_layout=extra_layout,
+        seed=42,
+        num_runs=0,
+    ).to_test_param()
+
+
+def _assert_small_heads_decode_close(actual, expected, label="out"):
+    assert kk.check_is_allclose(
+        label, actual[0], expected[0],
+        abs_tol=1e-3, rel_tol=2.01 / 128, cos_diff_tol=5e-6,
+    )
+    torch.testing.assert_close(actual[1], expected[1], atol=1e-5, rtol=8.01 / 65536)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="SM90 small-head decode",
@@ -266,56 +315,17 @@ _counter = kk.Counter()
 @torch.inference_mode()
 def test_small_heads_decode_preserves_sparse_attention(heads, layout, extra_layout, case):
     """ETAP preserves quantized attention, sink, empty-row and strided-output semantics."""
-    dim = layout.get_meta()[0]
+    p = _small_heads_decode_params(heads, layout, extra_layout, case)
+    dim = p.d_qk
     with torch.device("cuda"):
         # generate_testcase_for_decode uses the caller's default floating dtype.
         previous_dtype = torch.get_default_dtype()
         torch.set_default_dtype(torch.bfloat16)
         try:
-            persistent = case.startswith("persistent")
-            persistent_batch = (
-                2 * torch.cuda.get_device_properties("cuda").multi_processor_count + 1
-            )
-            extra = extra_layout is not None or case in ("extra", "persistent_extra", "persistent_split")
-            lengths = case in ("length", "extra", "invariant", "persistent_length")
-            p = RawTestParam(
-                b=(
-                    4
-                    if case == "persistent_split"
-                    else (
-                        persistent_batch // 3 + 1
-                        if case == "persistent_multiquery"
-                        else persistent_batch
-                    )
-                )
-                if persistent
-                else (64 if case == "unsplit" else 2),
-                h_q=heads,
-                s_q=3
-                if case == "persistent_multiquery"
-                else (1 if persistent or case == "unsplit" else 3),
-                h_kv=1,
-                s_kv=257,
-                is_varlen=True,
-                topk=127 if case == "extra" else 128,
-                d_qk=dim,
-                block_size=64 if persistent else 69,
-                have_topk_length=lengths,
-                enable_attn_sink=case != "plain",
-                is_all_indices_invalid=case
-                in ("empty", "persistent_empty", "persistent_invalid"),
-                extra_s_k=257 if extra else None,
-                extra_topk=(512 if persistent else 509) if extra else None,
-                extra_block_size=(64 if persistent else 61) if extra else None,
-                have_extra_topk_length=extra and lengths,
-                kvcache_layout=layout,
-                extra_kvcache_layout=extra_layout,
-                seed=42,
-                num_runs=0,
-            ).to_test_param()
             t = lib.generate_testcase_for_decode(p)
         finally:
             torch.set_default_dtype(previous_dtype)
+        extra = t.extra_kv_scope is not None
         if case == "persistent_invalid":
             indices = t.kv_scope.indices_in_kvcache
             indices[..., ::2] = 2**31 - 1
@@ -378,15 +388,7 @@ def test_small_heads_decode_preserves_sparse_attention(heads, layout, extra_layo
             else ref.ref_sparse_attn_decode(p, t)
         )
         assert actual[0].data_ptr() == out.data_ptr()
-        assert kk.check_is_allclose(
-            "out",
-            actual[0],
-            expected[0],
-            abs_tol=1e-3,
-            rel_tol=2.01 / 128,
-            cos_diff_tol=5e-6,
-        )
-        torch.testing.assert_close(actual[1], expected[1], atol=1e-5, rtol=8.01 / 65536)
+        _assert_small_heads_decode_close(actual, expected)
         assert torch.isnan(storage[:, :, :8]).all()
         assert torch.isnan(storage[:, :, 8 + heads :]).all()
         if case == "unaligned_output":
@@ -419,7 +421,7 @@ def test_small_heads_decode_preserves_sparse_attention(heads, layout, extra_layo
             )
             torch.testing.assert_close(single[0], saved[0][:1], atol=0, rtol=0)
             torch.testing.assert_close(single[1], saved[1][:1], atol=0, rtol=0)
-        if lengths:
+        if p.have_topk_length:
             scopes = [t.kv_scope] + ([t.extra_kv_scope] if extra else [])
             original_lengths = [scope.topk_length.clone() for scope in scopes]
             # Replay after crossing key-tile boundaries, including empty -> nonempty.
@@ -429,11 +431,7 @@ def test_small_heads_decode_preserves_sparse_attention(heads, layout, extra_layo
                     scope.topk_length.copy_(original if limit is None else original.clamp_max(limit))
                 graph.replay()
                 expected = ref.ref_sparse_attn_decode(p, t)
-                assert kk.check_is_allclose(
-                    "replayed out", captured[0], expected[0],
-                    abs_tol=1e-3, rel_tol=2.01 / 128, cos_diff_tol=5e-6,
-                )
-                torch.testing.assert_close(captured[1], expected[1], atol=1e-5, rtol=8.01 / 65536)
+                _assert_small_heads_decode_close(captured, expected, "replayed out")
 
 
 @pytest.mark.skipif(

@@ -548,15 +548,11 @@ sparse_attn_decode_interface(
     STD_TORCH_CHECK(is_valid_kv_format_pair(model_type, extra_model_type), "invalid kv format pair, ", get_dynamic_enum_name(model_type), " and ", get_dynamic_enum_name(extra_model_type));
 
     const bool small_heads = arch.is_sm90a() && is_sm90_small_heads_h_q(h_q);
+    STD_TORCH_CHECK(small_heads || h_q == 64 || h_q == 128, "Unsupported h_q: ", h_q);
     if (small_heads) {
         STD_TORCH_CHECK(model_type == ModelType::V4 || model_type == ModelType::V32 || model_type == ModelType::V41,
                         "SM90 small-head sparse decode requires V3.2, V4 or V4.1 FP8 KV cache");
     }
-
-    // Split-KV only pays off when a request has enough work, but the SM90 kernels and the
-    // preserved NVFP4 kernel have no unsplit path and always consume the split metadata.
-    bool must_split_kv = arch.is_sm90a() || model_type == ModelType::V32_NVFP4_FP8ROPE;
-    bool enable_split_kv = must_split_kv || (!enable_batch_invariant && !(topk + extra_topk <= 640));
 
     KU_CHECK_SHAPE(kv, num_blocks, page_block_size, h_kv, kv_cache_bytes_per_token(model_type));
     KU_CHECK_SHAPE(extra_kv, extra_num_blocks, extra_page_block_size, h_kv, kv_cache_bytes_per_token(extra_model_type));
@@ -583,51 +579,6 @@ sparse_attn_decode_interface(
         out = torch::stable::new_empty(q, {b, s_q, h_q, d_v});
     }
     Tensor lse = torch::stable::new_empty(q, {b, s_q, h_q}, ScalarType::Float);
-    std::vector<DecodeFeatures> features;
-    if (h_q == 64) {
-        features.push_back(DecodeFeatures::HEAD_64);
-    } else if (h_q == 128) {
-        features.push_back(DecodeFeatures::HEAD_128);
-    } else {
-        STD_TORCH_CHECK(small_heads, "Unsupported h_q: ", h_q);
-    }
-    if (d_qk == 576) {
-        features.push_back(DecodeFeatures::HEAD_DIM_576);
-    } else if (d_qk == 512) {
-        features.push_back(DecodeFeatures::HEAD_DIM_512);
-    } else {
-        STD_TORCH_CHECK(false, "Unsupported d_qk: ", d_qk);
-    }
-    if (have_attn_sink) {
-        features.push_back(DecodeFeatures::ATTN_SINK);
-    }
-    if (have_topk_length) {
-        features.push_back(DecodeFeatures::TOPK_LENGTH);
-    }
-    if (have_extra_kcache) {
-        features.push_back(DecodeFeatures::EXTRA_KVCACHE);
-    }
-    if (have_extra_topk_length) {
-        features.push_back(DecodeFeatures::EXTRA_TOPK_LENGTH);
-    }
-    if (enable_batch_invariant) {
-        features.push_back(DecodeFeatures::BATCH_INVARIANT);
-    }
-    for (ModelType mt : {model_type, extra_model_type}) {
-        if (mt == ModelType::V32) {
-            features.push_back(DecodeFeatures::V32_KVCACHE_FORMAT);
-        } else if (mt == ModelType::V4) {
-            features.push_back(DecodeFeatures::V4_KVCACHE_FORMAT);
-        } else if (mt == ModelType::V41) {
-            features.push_back(DecodeFeatures::V41_KVCACHE_FORMAT);
-        } else if (mt == ModelType::V41_FP4) {
-            features.push_back(DecodeFeatures::V41_FP4_KVCACHE_FORMAT);
-        } else if (mt == ModelType::V32_NVFP4_FP8ROPE) {
-            features.push_back(DecodeFeatures::NVFP4_FP8ROPE_KVCACHE_FORMAT);
-        } else {
-            STD_TORCH_CHECK(false, "Unsupported model type: ", (int)mt);
-        }
-    }
 
     SparseAttnDecodeParams params = {
         b, s_q, h_q, h_kv, d_qk, d_v,
@@ -662,7 +613,7 @@ sparse_attn_decode_interface(
         arch.num_sms,
         get_current_cuda_stream(q),
 
-        enable_split_kv,
+        false,  // Each implementation selects its split-KV policy below.
     };
 
     if (small_heads) {
@@ -670,12 +621,52 @@ sparse_attn_decode_interface(
         return {out, torch::stable::transpose(lse, 1, 2), std::nullopt, std::nullopt};
     }
 
+    // The SM90 64/128-head kernels and the preserved NVFP4 kernel always need
+    // split metadata. Other kernels split only when a request has enough work.
+    const bool must_split_kv = arch.is_sm90a() || model_type == ModelType::V32_NVFP4_FP8ROPE;
+    params.enable_split_kv = must_split_kv || (!enable_batch_invariant && topk + extra_topk > 640);
+
+    std::vector<DecodeFeatures> features = {
+        h_q == 64 ? DecodeFeatures::HEAD_64 : DecodeFeatures::HEAD_128,
+        d_qk == 576 ? DecodeFeatures::HEAD_DIM_576 : DecodeFeatures::HEAD_DIM_512,
+    };
+    if (have_attn_sink) {
+        features.push_back(DecodeFeatures::ATTN_SINK);
+    }
+    if (have_topk_length) {
+        features.push_back(DecodeFeatures::TOPK_LENGTH);
+    }
+    if (have_extra_kcache) {
+        features.push_back(DecodeFeatures::EXTRA_KVCACHE);
+    }
+    if (have_extra_topk_length) {
+        features.push_back(DecodeFeatures::EXTRA_TOPK_LENGTH);
+    }
+    if (enable_batch_invariant) {
+        features.push_back(DecodeFeatures::BATCH_INVARIANT);
+    }
+    for (ModelType mt : {model_type, extra_model_type}) {
+        if (mt == ModelType::V32) {
+            features.push_back(DecodeFeatures::V32_KVCACHE_FORMAT);
+        } else if (mt == ModelType::V4) {
+            features.push_back(DecodeFeatures::V4_KVCACHE_FORMAT);
+        } else if (mt == ModelType::V41) {
+            features.push_back(DecodeFeatures::V41_KVCACHE_FORMAT);
+        } else if (mt == ModelType::V41_FP4) {
+            features.push_back(DecodeFeatures::V41_FP4_KVCACHE_FORMAT);
+        } else if (mt == ModelType::V32_NVFP4_FP8ROPE) {
+            features.push_back(DecodeFeatures::NVFP4_FP8ROPE_KVCACHE_FORMAT);
+        } else {
+            STD_TORCH_CHECK(false, "Unsupported model type: ", (int)mt);
+        }
+    }
+
     auto impl = make_decode_impl(arch, h_q, d_qk, model_type);
 
     DecodeImplMeta impl_meta = impl->get_meta(h_q, s_q);
 
     SplitKVBuffers split_buffers;
-    if (enable_split_kv) {
+    if (params.enable_split_kv) {
         // Get MLA metadata if necessary
         if (!tile_scheduler_metadata.has_value()) {
             tile_scheduler_metadata = torch::stable::new_empty(q, {impl_meta.num_sm_parts, sizeof(DecodingSchedMeta)/4}, ScalarType::Int);
@@ -717,7 +708,7 @@ sparse_attn_decode_interface(
     }
 
     impl->run(params, features);
-    if (enable_split_kv) {
+    if (params.enable_split_kv) {
         smxx::decode::run_flash_mla_combine_kernel(params);
     }
 

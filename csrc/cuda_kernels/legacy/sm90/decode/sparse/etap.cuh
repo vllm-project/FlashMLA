@@ -151,17 +151,16 @@ static __device__ __forceinline__ int key_length(const SparseAttnDecodeParams &p
     return lengths ? min(width, max(0, __ldg(lengths + query / params.s_q))) : width;
 }
 
-static __device__ __forceinline__ int tile_begin(const SparseAttnDecodeParams &params, int query, int num_splits) {
-    const int tiles = ku::ceil_div(key_length(params, query, false), int(B_TOPK))
-                    + ku::ceil_div(key_length(params, query, true), int(B_TOPK));
-    return min(tiles, int(blockIdx.y) * ku::ceil_div(tiles, num_splits));
-}
+struct QueryTiles {
+    int main_tiles, begin, count;
+};
 
-static __device__ __forceinline__ int num_tiles(const SparseAttnDecodeParams &params, int query, int num_splits) {
-    const int tiles = ku::ceil_div(key_length(params, query, false), int(B_TOPK))
-                    + ku::ceil_div(key_length(params, query, true), int(B_TOPK));
+static __device__ __forceinline__ QueryTiles query_tiles(const SparseAttnDecodeParams &params, int query, int num_splits) {
+    const int main_tiles = ku::ceil_div(key_length(params, query, false), int(B_TOPK));
+    const int tiles = main_tiles + ku::ceil_div(key_length(params, query, true), int(B_TOPK));
     const int per_split = ku::ceil_div(tiles, num_splits);
-    return max(0, min(per_split, tiles - int(blockIdx.y) * per_split));
+    const int begin = min(tiles, int(blockIdx.y) * per_split);
+    return {main_tiles, begin, min(per_split, tiles - begin)};
 }
 
 // Issued by the producer warpgroup; arrives on `bar` once Q is in shared memory
@@ -202,7 +201,7 @@ static __device__ __forceinline__ void load_kv_block(
     const int group_idx = idx_in_warpgroup / GROUP_SIZE;
     const int batch = query / params.s_q, seq = query % params.s_q;
     const int topk_length = key_length(params, query, extra);
-    bf16* my_sKV_base = &(make_tensor(make_smem_ptr(plan.k[0].data()), SmemLayoutKTiles<1>{})(group_idx, idx_in_group*8));
+    bf16* my_sKV_base = &(make_tensor(make_smem_ptr(plan.k[buf].data()), SmemLayoutKTiles<1>{})(group_idx, idx_in_group*8));
     const int page_size = extra ? params.extra_page_block_size : params.page_block_size;
     const int num_pages = extra ? params.extra_num_blocks : params.num_blocks;
     const int page_stride = extra ? params.stride_extra_kv_block : params.stride_kv_block;
@@ -331,7 +330,7 @@ static __device__ __forceinline__ void load_kv_block(
                             *reinterpret_cast<Raw*>(dst) = raw;
                         }
                     } else {
-                        auto* dst = my_sKV_base + buf*B_TOPK*D_QK + tile_idx*B_TOPK*64 + local_row*NUM_GROUPS*64;
+                        auto* dst = my_sKV_base + tile_idx*B_TOPK*64 + local_row*NUM_GROUPS*64;
                         const auto* src = rows[local_row] + ROPE_OFFSET + (col - QUANT_DIMS)*2;
                         if ((reinterpret_cast<uintptr_t>(src) & 15) == 0) {
                             asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
@@ -365,7 +364,7 @@ static __device__ __forceinline__ void load_kv_block(
                     NamedBarrier(128, NamedBarriers::producer_sync).arrive_and_wait_unaligned();
                     CUTE_UNROLL
                     for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
-                        auto* dst = my_sKV_base + buf*B_TOPK*D_QK + tile_idx*B_TOPK*64 + local_row*NUM_GROUPS*64;
+                        auto* dst = my_sKV_base + tile_idx*B_TOPK*64 + local_row*NUM_GROUPS*64;
                         *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(&values[local_row]);
                     }
                 }
@@ -435,7 +434,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
         int k_phase = 0, q_phase = 0, epilogue_phase = 0;
         CUTE_NO_UNROLL
         for (int s_q_idx = blockIdx.x; s_q_idx < params.b * params.s_q; s_q_idx += gridDim.x) {
-            const int num_blocks = num_tiles(params, s_q_idx, num_splits);
+            const int num_blocks = query_tiles(params, s_q_idx, num_splits).count;
             const int batch = s_q_idx / params.s_q, seq = s_q_idx % params.s_q;
             const int split = batch * num_splits + blockIdx.y;
             if constexpr (SPLIT) {
@@ -684,9 +683,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
 
         CUTE_NO_UNROLL
         for (int s_q_idx = blockIdx.x; s_q_idx < params.b * params.s_q; s_q_idx += gridDim.x) {
-            const int main_tiles = ku::ceil_div(key_length(params, s_q_idx, false), int(B_TOPK));
-            const int first_tile = tile_begin(params, s_q_idx, num_splits);
-            const int num_blocks = num_tiles(params, s_q_idx, num_splits);
+            const auto tiles = query_tiles(params, s_q_idx, num_splits);
 
             // Q is free once all math warpgroups have issued their last QK of the previous query
             if (!is_first_query) {
@@ -697,11 +694,11 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
             load_q(params, plan.q.data(), s_q_idx, idx_in_warpgroup, plan.bar_q_ready);
 
             CUTE_NO_UNROLL
-            for (int block_idx = 0; block_idx < num_blocks; ++block_idx) {
+            for (int block_idx = 0; block_idx < tiles.count; ++block_idx) {
                 const int buf = block_idx % NUM_MATH_WARPGROUPS;
-                const int tile = first_tile + block_idx;
-                const bool extra = tile >= main_tiles;
-                const int rel_tile = tile - (extra ? main_tiles : 0);
+                const int tile = tiles.begin + block_idx;
+                const bool extra = tile >= tiles.main_tiles;
+                const int rel_tile = tile - (extra ? tiles.main_tiles : 0);
                 const int phase = (free_phases >> buf) & 1;
                 if constexpr (MODEL_TYPE == EXTRA_MODEL_TYPE) {
                     load_kv_block<Format>(params, plan, s_q_idx, rel_tile, extra, buf, phase, idx_in_warpgroup);
