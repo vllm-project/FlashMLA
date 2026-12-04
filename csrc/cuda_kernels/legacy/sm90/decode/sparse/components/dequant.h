@@ -33,6 +33,25 @@ bf16x8 cvt_fp8x8_bf16x8(const fp8x8 &inputs, const __nv_bfloat162 &scale_bf162) 
     return result;
 }
 
+// Hopper has no native e2m1 conversion. Expand each nibble directly to BF16.
+__device__ __forceinline__
+bf16x8 cvt_fp4x8_bf16x8(uint32_t inputs, const __nv_bfloat162 &scale_bf162) {
+    auto decode = [](uint32_t code) {
+        const uint32_t magnitude = code & 7;
+        const uint32_t bits = magnitude >= 2 ? (magnitude + 252) << 6
+                                             : (magnitude ? 0x3f00 : 0);
+        return __ushort_as_bfloat16(bits | ((code & 8) << 12));
+    };
+    bf16x8 result;
+    auto* pairs = reinterpret_cast<__nv_bfloat162*>(&result);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        pairs[i] = __hmul2(__halves2bfloat162(
+            decode(inputs >> (i*8)), decode(inputs >> (i*8 + 4))), scale_bf162);
+    }
+    return result;
+}
+
 enum class L1CacheHint {
     NO_ALLOCATE,
     EVICT_FIRST,

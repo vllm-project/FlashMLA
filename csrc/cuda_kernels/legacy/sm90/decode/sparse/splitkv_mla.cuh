@@ -519,13 +519,15 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                         if (block_idx+1 != (MODEL_TYPE == ModelType::V32 ? args.end_block_idx : args.num_orig_kv_blocks))
                             nxt_token_indexs[round] = __ldg(gIndices + (block_idx+1)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
                     } else {
+                        const int index_offset = rel_block_idx*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx;
                         if constexpr (IS_FIRST_EXTRA_BLOCK) {
-                            token_index = __ldg(gExtraIndices + (block_idx-args.num_orig_kv_blocks)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
+                            token_index = index_offset < params.extra_topk ? __ldg(gExtraIndices + index_offset) : -1;
                         } else {
                             token_index = nxt_token_indexs[round];
                         }
                         if (block_idx+1 != args.end_block_idx)
-                            nxt_token_indexs[round] = __ldg(gExtraIndices + (block_idx+1-args.num_orig_kv_blocks)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
+                            nxt_token_indexs[round] = index_offset + TOPK_BLOCK_SIZE < params.extra_topk
+                                ? __ldg(gExtraIndices + index_offset + TOPK_BLOCK_SIZE) : -1;
                     }
                     
                     if constexpr (MODEL_TYPE == ModelType::V4) {
@@ -634,7 +636,18 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                             return index != -1 && rel_block_idx*TOPK_BLOCK_SIZE + lane_idx*2 + offset_within_thread < topk_length;
                         }
                     };
-                    int2 indices = __ldg((int2*)(indices_base + lane_idx*2));
+                    const int index_offset = rel_block_idx*TOPK_BLOCK_SIZE + lane_idx*2;
+                    const int index_count = IS_EXTRA_BLOCK ? params.extra_topk : params.topk;
+                    const int* index_ptr = indices_base + lane_idx*2;
+                    int2 indices;
+                    // Odd row strides can misalign int2; the last extra tile may also be partial.
+                    if ((reinterpret_cast<uintptr_t>(index_ptr) & (alignof(int2) - 1)) == 0
+                        && index_offset + 1 < index_count) {
+                        indices = __ldg(reinterpret_cast<const int2*>(index_ptr));
+                    } else {
+                        indices.x = index_offset < index_count ? __ldg(index_ptr) : -1;
+                        indices.y = index_offset + 1 < index_count ? __ldg(index_ptr + 1) : -1;
+                    }
                     *(char2*)(&plan.is_kv_valid[buf_idx][lane_idx*2]) = {
                         is_index_valid(indices.x, 0),
                         is_index_valid(indices.y, 1)
