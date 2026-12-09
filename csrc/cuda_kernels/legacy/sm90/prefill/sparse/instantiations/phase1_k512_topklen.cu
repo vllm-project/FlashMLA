@@ -7,4 +7,8 @@ namespace legacy::sm90::prefill::sparse_fwd {
 // = true / false respectively, to compile them in parallel.
 template void run_fwd_phase1_kernel<512, true>(const SparseAttnFwdParams& params);
 
+void run_head_major_prefill(const HeadMajorPrefillParams& params) {
+    KernelTemplate<512, true, true>::run(params);
+}
+
 }
