@@ -67,7 +67,8 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_fwd(
     bool round_sf,
     bool use_packed_ue8m0,
     const std::optional<Tensor> &out_fp8_,
-    const std::optional<Tensor> &out_sf_);
+    const std::optional<Tensor> &out_sf_,
+    bool head_major = false);
 
 std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
     const Tensor &q,
@@ -92,7 +93,8 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
     bool round_sf,
     bool use_packed_ue8m0,
     const std::optional<Tensor> &out_fp8_,
-    const std::optional<Tensor> &out_sf_);
+    const std::optional<Tensor> &out_sf_,
+    bool head_major);
 
 std::vector<Tensor> permute_q_b_proj(
     const Tensor &q_b_proj,

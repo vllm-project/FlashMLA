@@ -97,6 +97,40 @@ def prefill(
     return out_fp8, out_sf, max_logits, lse
 
 
+def prefill_head_major(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    token_positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    sm_scale: float,
+    *,
+    attn_sink: Optional[torch.Tensor] = None,
+    topk_length: Optional[torch.Tensor] = None,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """SM90 BF16 sparse prefill with fused Q RoPE, inverse O RoPE and K128 FP8 cast.
+
+    Q is unrotated BF16 `[T, 64, 512]` in head order. KV is gathered,
+    already rotated BF16 `[S, 1, 512]`. Each int32 row of `indices[T, 1, K]`
+    selects KV rows. Invalid indices and slots beyond `topk_length[T]` are
+    masked. Positions are int64 and index the FP32 cosine/sine table.
+
+    Returns E4M3 `[T, 8, 4096]`, FP32 power-of-two scales `[T, 8, 32]`,
+    max logits and LSE (both FP32 `[T, 64]`). Empty attention rows produce
+    zero activations, negative infinite max logits and positive infinite LSE.
+    Pass token slices of a shared activation and scale buffer in `out` to
+    feed the same grouped projection as decode.
+    """
+    x, sf = out if out is not None else (None, None)
+    x, sf, max_logits, lse = flash_mla_cuda.fused_norm_rope_attn_rope_cast_fwd(
+        q, kv, indices, sm_scale, 512, attn_sink, topk_length,
+        False, 0.0, token_positions, False, 64, cos_sin_cache,
+        8, 128, True, True, False, x, sf, True,
+    )
+    return x, sf, max_logits, lse
+
+
 def decode(
     enable_q_norm: bool,
     rms_norm_eps: float,
@@ -182,6 +216,45 @@ def decode(
         out_fp8_buf, out_sf_buf
     )
     return out_fp8, out_sf, lse
+
+
+def decode_head_major(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    indices_in_kvcache: torch.Tensor,
+    token_positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    sm_scale: float,
+    *,
+    attn_sink: Optional[torch.Tensor] = None,
+    topk_length: Optional[torch.Tensor] = None,
+    extra_k_cache: Optional[torch.Tensor] = None,
+    extra_indices_in_kvcache: Optional[torch.Tensor] = None,
+    extra_topk_length: Optional[torch.Tensor] = None,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """SM90 whole-query sparse decode with Q RoPE, inverse output RoPE and FP8 cast.
+
+    Q is contiguous BF16 [tokens, 64, 512] in ordinary head order, after any
+    normalization and before RoPE. Positions index rows of the FP32 [positions, 64]
+    cosine/sine cache. Both paged KV inputs use the 584-byte format. Each int32
+    index row is padded to a multiple of 64; -1 masks a slot. Optional lengths
+    give the valid prefix of each index row.
+
+    Returns head-major E4M3 [tokens, 8, 4096], FP32 scales [tokens, 8, 32]
+    with unit token stride, and FP32 LSE [tokens, 64]. Each 128 consecutive
+    channels share one power-of-two dequantization scale.
+    An empty row produces zero activations and positive infinite LSE. The
+    optional pair of output buffers follows the same stride contract as decode().
+    """
+    out_fp8, out_sf = out if out is not None else (None, None)
+    x, sf, lse = flash_mla_cuda.fused_norm_rope_attn_rope_cast_decode(
+        q, k_cache, indices_in_kvcache, sm_scale, 512, attn_sink, topk_length,
+        extra_k_cache, extra_indices_in_kvcache, extra_topk_length,
+        False, 0.0, token_positions, False, 64, cos_sin_cache,
+        8, 128, True, True, False, out_fp8, out_sf, True,
+    )
+    return x, sf, lse
 
 
 def permute_q_b_proj(

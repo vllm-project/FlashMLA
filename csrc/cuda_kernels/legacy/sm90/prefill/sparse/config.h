@@ -9,16 +9,17 @@
 #include <kerutils/kerutils.cuh>
 
 #include "cuda_kernels/legacy/defines.h"
-#include "params.h"
+#include "phase1.h"
 
 namespace legacy::sm90::prefill::sparse_fwd {
 
 using namespace cute;
 
-template<int D_QK, bool HAVE_TOPK_LENGTH>
+template<int D_QK, bool HAVE_TOPK_LENGTH, bool HEAD_MAJOR = false>
 class KernelTemplate {
 public:
 
+using Params = std::conditional_t<HEAD_MAJOR, HeadMajorPrefillParams, SparseAttnFwdParams>;
 static constexpr int D_Q = D_QK;
 static constexpr int D_K = D_QK;
 static constexpr int D_V = 512;
@@ -66,7 +67,7 @@ using SmemLayoutS = decltype(coalesce(tile_to_shape(
     Shape<Int<B_H>, Int<B_TOPK>>{}
 ), Shape<_1, _1>{}));
 
-struct SharedMemoryPlan {
+struct AttentionStorage {
     union {
         array_aligned<bf16, cosize_v<SmemLayoutQ>> q;
         array_aligned<bf16, cosize_v<SmemLayoutO>> o;
@@ -80,6 +81,11 @@ struct SharedMemoryPlan {
     float final_max_logits[64], final_lse[64];
     transac_bar_t bar_q, bar_k0_free[2], bar_k0_ready[2], bar_k1_free[2], bar_k1_ready[2], bar_is_kv_valid_ready;
 };
+
+struct HeadMajorStorage : AttentionStorage {
+    transac_bar_t max_ready[2];
+};
+using SharedMemoryPlan = std::conditional_t<HEAD_MAJOR, HeadMajorStorage, AttentionStorage>;
 
 using TiledMMA_QK = decltype(make_tiled_mma(
     GMMA::MMA_64x64x16_F32BF16BF16_SS<GMMA::Major::K, GMMA::Major::K>{},
@@ -115,6 +121,17 @@ enum NamedBarriers : uint32_t {
     epilogue_sync = 7
 };
 
+// The two math warpgroups can reach the same handoff from different PCs.
+static CUTE_DEVICE void wait_group(uint32_t threads, NamedBarriers barrier) {
+    if constexpr (HEAD_MAJOR) cutlass::arch::NamedBarrier(threads, barrier).arrive_and_wait_unaligned();
+    else cutlass::arch::NamedBarrier::arrive_and_wait(threads, barrier);
+}
+
+static CUTE_DEVICE void arrive_group(uint32_t threads, NamedBarriers barrier) {
+    if constexpr (HEAD_MAJOR) cutlass::arch::NamedBarrier(threads, barrier).arrive_unaligned();
+    else cutlass::arch::NamedBarrier::arrive(threads, barrier);
+}
+
 // Save rPb (64x64, bfloat16) to sP using the stmatrix instruction
 template<
     typename Tensor0,
@@ -137,9 +154,9 @@ static __forceinline__ __device__ void save_rS_to_sS(
 
 template<typename TMAParams>
 static __device__ __forceinline__ void
-devfunc(const SparseAttnFwdParams &params, const TMAParams &tma_params);
+devfunc(const Params &params, const TMAParams &tma_params);
 
-static void run(const SparseAttnFwdParams &params);
+static void run(const Params &params);
 
 };
 
