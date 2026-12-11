@@ -1,5 +1,8 @@
 #include "common.h"
 
+#include <cmath>
+#include <limits>
+
 #include "params.h"
 
 #include "cuda_kernels/sm100/prefill/sparse/fwd/head64/phase1.h"
@@ -8,6 +11,105 @@
 #include "cuda_kernels/legacy/sm90/prefill/sparse/phase1.h"
 #include "cuda_kernels/legacy/sm100/prefill/sparse/fwd/head128/phase1.h"
 #include "cuda_kernels/legacy/sm100/prefill/sparse/fwd/head64/phase1.h"
+
+std::tuple<Tensor, Tensor> sparse_prefill_h64_fused_rope(
+    const Tensor& q,
+    const Tensor& kv,
+    const Tensor& indices,
+    double sm_scale,
+    const Tensor& attn_sink,
+    const Tensor& topk_length,
+    const Tensor& positions,
+    const Tensor& cos_sin,
+    const Tensor& out
+) {
+    using bf16 = cutlass::bfloat16_t;
+    KU_CHECK_NDIM(q, 3);
+    KU_CHECK_NDIM(kv, 3);
+    KU_CHECK_NDIM(indices, 3);
+    KU_CHECK_NDIM(cos_sin, 2);
+    const int64_t rows = q.size(0), kv_rows = kv.size(0), width = indices.size(2);
+    STD_TORCH_CHECK(width == 128 || width == 640, "Expected index width 128 or 640");
+    STD_TORCH_CHECK(
+        rows <= std::numeric_limits<int>::max() / width &&
+        kv_rows > 0 && kv_rows <= std::numeric_limits<int>::max(),
+        "Unsupported sparse prefill size"
+    );
+    STD_TORCH_CHECK(std::isfinite(sm_scale) && sm_scale > 0, "Expected positive finite sm_scale");
+    KU_CHECK_SHAPE(q, rows, 64, 512);
+    KU_CHECK_SHAPE(kv, kv_rows, 1, 512);
+    KU_CHECK_SHAPE(indices, rows, 1, width);
+    KU_CHECK_SHAPE(attn_sink, 64);
+    KU_CHECK_SHAPE(topk_length, rows);
+    KU_CHECK_SHAPE(positions, rows);
+    KU_CHECK_SHAPE(cos_sin, cos_sin.size(0), 64);
+    KU_CHECK_SHAPE(out, 8, rows, 4096);
+    STD_TORCH_CHECK(
+        cos_sin.size(0) > 0 && out.stride(2) == 1 && out.stride(1) == 4096 &&
+        out.stride(0) >= rows * 4096 && out.stride(0) % 4096 == 0,
+        "Expected a grouped BF16 output with full-batch group stride and a nonempty angle table"
+    );
+
+    KU_CHECK_DTYPE(q, ScalarType::BFloat16);
+    KU_CHECK_DTYPE(kv, ScalarType::BFloat16);
+    KU_CHECK_DTYPE(indices, ScalarType::Int);
+    KU_CHECK_DTYPE(attn_sink, ScalarType::Float);
+    KU_CHECK_DTYPE(topk_length, ScalarType::Int);
+    KU_CHECK_DTYPE(positions, ScalarType::Long);
+    KU_CHECK_DTYPE(cos_sin, ScalarType::Float);
+    KU_CHECK_DTYPE(out, ScalarType::BFloat16);
+    KU_CHECK_DEVICE(q);
+    const auto device = q.get_device_index();
+    STD_TORCH_CHECK(out.is_cuda() && out.get_device_index() == device, "Expected output on the Q device");
+    const auto out_begin = reinterpret_cast<uintptr_t>(out.data_ptr());
+    const auto out_end = out_begin + (7 * out.stride(0) + rows * 4096) * sizeof(bf16);
+    const auto check_input = [&](const Tensor& tensor, int element_bytes) {
+        STD_TORCH_CHECK(
+            tensor.is_cuda() && tensor.get_device_index() == device && tensor.is_contiguous(),
+            "Expected contiguous tensors on the Q device"
+        );
+        const auto begin = reinterpret_cast<uintptr_t>(tensor.data_ptr());
+        const auto end = begin + tensor.numel() * element_bytes;
+        STD_TORCH_CHECK(rows == 0 || begin >= out_end || end <= out_begin, "Input overlaps grouped output");
+    };
+    check_input(q, sizeof(bf16));
+    check_input(kv, sizeof(bf16));
+    check_input(indices, sizeof(int));
+    check_input(attn_sink, sizeof(float));
+    check_input(topk_length, sizeof(int));
+    check_input(positions, sizeof(int64_t));
+    check_input(cos_sin, sizeof(float));
+    STD_TORCH_CHECK(
+        reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(kv.data_ptr()) % 16 == 0 && out_begin % 16 == 0,
+        "Expected 16-byte alignment for Q, KV and grouped output"
+    );
+
+    torch::stable::accelerator::DeviceGuard guard(device);
+    const Arch arch;
+    STD_TORCH_CHECK(arch.is_sm90a(), "Fused H64 sparse prefill requires SM90a");
+    auto max_logits = torch::stable::new_empty(q, {rows, 64}, ScalarType::Float);
+    auto lse = torch::stable::new_empty(q, {rows, 64}, ScalarType::Float);
+    if (rows > 0) {
+        const H64FusedRopePrefillParams params = {
+            {
+                static_cast<int>(rows), static_cast<int>(kv_rows), 64, 1, 512, 512, static_cast<int>(width),
+                static_cast<float>(sm_scale), static_cast<float>(sm_scale * LOG_2_E),
+                static_cast<bf16*>(q.data_ptr()), static_cast<bf16*>(kv.data_ptr()),
+                static_cast<int*>(indices.data_ptr()), static_cast<float*>(attn_sink.data_ptr()),
+                static_cast<int*>(topk_length.data_ptr()),
+                64 * 512, 512, 512, 512, static_cast<int>(width), static_cast<int>(width),
+                static_cast<bf16*>(out.data_ptr()), static_cast<float*>(max_logits.data_ptr()),
+                static_cast<float*>(lse.data_ptr()), 4096, 512,
+                SparseAttnFwdMode::Prefill, arch.num_sms, get_current_cuda_stream(q),
+            },
+            out.stride(0) / 4096, static_cast<const int64_t*>(positions.data_ptr()),
+            static_cast<const float*>(cos_sin.data_ptr()), cos_sin.size(0),
+        };
+        legacy::sm90::prefill::sparse_fwd::run_h64_fused_rope_prefill(params);
+    }
+    return {max_logits, lse};
+}
 
 enum class FwdFeatures : int {
     SMALL_HEADS,

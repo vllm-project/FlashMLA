@@ -8,6 +8,7 @@ def test_stable_extension_registers_all_public_operators():
         "sparse_decode_fwd",
         "dense_decode_fwd",
         "sparse_prefill_fwd",
+        "sparse_prefill_h64_fused_rope",
         "dense_prefill_fwd",
         "dense_prefill_bwd",
         "fused_norm_rope_attn_rope_cast_fwd",

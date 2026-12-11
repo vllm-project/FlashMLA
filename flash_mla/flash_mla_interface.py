@@ -255,6 +255,29 @@ def flash_mla_sparse_fwd(
     return results
 
 
+def flash_mla_sparse_prefill_h64_fused_rope(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    attn_sink: torch.Tensor,
+    topk_length: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin: torch.Tensor,
+    out: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Rotate contiguous BF16 H64/D512 Q and write inverse-rotated BF16 groups.
+
+    SM90a only. KV is already rotated and gathered as [M, 1, 512].
+    Each int64 position indexes a row of [32 cosines, 32 sines].
+    The caller owns the [8, rows, 4096] output. It may be a row slice of
+    a larger batch with the same group stride. Return FP32 max logits and LSE.
+    """
+    return flash_mla_cuda.sparse_prefill_h64_fused_rope(
+        q, kv, indices, sm_scale, attn_sink, topk_length, positions, cos_sin, out
+    )
+
+
 def _flash_attn_varlen_forward(
     q: torch.Tensor,
     k: torch.Tensor,
