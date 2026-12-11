@@ -15,9 +15,11 @@ namespace legacy::sm90::prefill::sparse_fwd {
 
 using namespace cute;
 
-template<int D_QK, bool HAVE_TOPK_LENGTH>
+template<int D_QK, bool HAVE_TOPK_LENGTH, bool FUSE_ROPE = false>
 class KernelTemplate {
 public:
+
+using Params = std::conditional_t<FUSE_ROPE, H64FusedRopePrefillParams, SparseAttnFwdParams>;
 
 static constexpr int D_Q = D_QK;
 static constexpr int D_K = D_QK;
@@ -137,9 +139,9 @@ static __forceinline__ __device__ void save_rS_to_sS(
 
 template<typename TMAParams>
 static __device__ __forceinline__ void
-devfunc(const SparseAttnFwdParams &params, const TMAParams &tma_params);
+devfunc(const Params &params, const TMAParams &tma_params);
 
-static void run(const SparseAttnFwdParams &params);
+static void run(const Params &params);
 
 };
 

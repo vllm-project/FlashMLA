@@ -11,6 +11,96 @@ import ref
 
 _counter = kk.Counter()
 
+
+def _rotate_h64(x, positions, cache, *, inverse=False):
+    cos, sin = cache[positions].unsqueeze(1).chunk(2, dim=-1)
+    if inverse:
+        sin = -sin
+    even, odd = x[..., 448::2].float(), x[..., 449::2].float()
+    output = x.clone()
+    output[..., 448::2] = torch.addcmul(-odd * sin, even, cos)
+    output[..., 449::2] = torch.addcmul(odd * cos, even, sin)
+    return output
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="SM90a kernel",
+)
+@pytest.mark.parametrize("width", [128, 640])
+@torch.inference_mode()
+def test_sm90_h64_fused_rope_sanitizer(width):
+    """Compare grouped slices, empty rows and address-stable length updates."""
+    from flash_mla import flash_mla_sparse_fwd, flash_mla_sparse_prefill_h64_fused_rope
+
+    with torch.device("cuda"):
+        p = TestParam(
+            9, 1073, width, h_q=64, d_qk=512, seed=17, num_runs=0,
+            have_attn_sink=True, have_topk_length=True,
+        )
+        t = lib.generate_testcase(p)
+        q = t.q.contiguous()
+        t.kv = t.kv.contiguous()
+        t.indices = t.indices.contiguous()
+        positions = torch.arange(p.s_q, dtype=torch.int64) + 1023
+        # Rotate every position with distinct nonzero angles.
+        phase = (
+            torch.arange(1040, dtype=torch.float32)[:, None]
+            * torch.linspace(0.002, 0.02, 32)
+        )
+        angles = torch.cat((phase.cos(), phase.sin()), dim=-1)
+        t.indices[2, :, 1::2] = -1
+        t.indices[3, :, 3::5] = p.s_kv
+        t.topk_length.copy_(torch.tensor(
+            [0, 1, 63, 64, 65, width - 2, width - 1, width, 0],
+            dtype=torch.int32,
+        ))
+        grouped = torch.full((8, p.s_q + 4, 4096), 4.0, dtype=torch.bfloat16)
+        out = grouped[:, 2:-2]
+
+        def run():
+            aux = []
+            for chunk in (slice(0, 4), slice(4, None)):
+                aux.append(flash_mla_sparse_prefill_h64_fused_rope(
+                    q[chunk], t.kv, t.indices[chunk], t.sm_scale, t.attn_sink,
+                    t.topk_length[chunk], positions[chunk], angles, out[:, chunk],
+                ))
+            return aux
+
+        def check(aux, *, fp32=False):
+            t.q = _rotate_h64(q, positions, angles)
+            baseline, max_logits, lse = flash_mla_sparse_fwd(
+                t.q, t.kv, t.indices, t.sm_scale,
+                attn_sink=t.attn_sink, topk_length=t.topk_length,
+            )
+            unfused = _rotate_h64(baseline, positions, angles, inverse=True)
+            expected = unfused.view(p.s_q, 8, 4096).transpose(0, 1)
+            torch.testing.assert_close(out, expected, atol=0, rtol=0)
+            got_max, got_lse = (torch.cat(chunks) for chunks in zip(*aux))
+            torch.testing.assert_close(got_max, max_logits, atol=0, rtol=0)
+            torch.testing.assert_close(got_lse, lse, atol=0, rtol=0)
+            assert grouped[:, :2].eq(4).all() and grouped[:, -2:].eq(4).all()
+            if fp32:
+                _, reference, ref_max, ref_lse = ref.ref_sparse_attn_fwd(p, t)
+                reference = _rotate_h64(reference, positions, angles, inverse=True)
+                assert kk.check_is_allclose(
+                    "fused O", out.float(), reference.view(p.s_q, 8, 4096).transpose(0, 1),
+                    abs_tol=8e-4, rel_tol=3.01/128, cos_diff_tol=7e-6,
+                )
+                torch.testing.assert_close(got_max, ref_max, atol=1e-5, rtol=2.01/65536)
+                torch.testing.assert_close(got_lse, ref_lse, atol=1e-5, rtol=2.01/65536)
+
+        check(run(), fp32=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+        for delta, length in ((-1, width - 1), (1, width), (-1, 0)):
+            positions.add_(delta)
+            t.topk_length[5:8].fill_(length)
+            graph.replay()
+            check(captured)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9, reason="SM90 kernel")
 @pytest.mark.parametrize("heads", [8, 16, 32, 64, 128])
 @pytest.mark.parametrize("dim", [512, 576])

@@ -17,6 +17,17 @@ std::vector<Tensor> sparse_attn_prefill_interface(
     const std::optional<Tensor> &topk_length,
     const std::optional<Tensor> &out_);
 
+std::tuple<Tensor, Tensor> sparse_prefill_h64_fused_rope(
+    const Tensor& q,
+    const Tensor& kv,
+    const Tensor& indices,
+    double sm_scale,
+    const Tensor& attn_sink,
+    const Tensor& topk_length,
+    const Tensor& positions,
+    const Tensor& cos_sin,
+    const Tensor& out);
+
 std::tuple<Tensor, Tensor, std::optional<Tensor>, std::optional<Tensor>>
 sparse_attn_decode_interface(
     const Tensor &q,

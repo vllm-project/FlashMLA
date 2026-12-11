@@ -100,6 +100,15 @@ struct SparseAttnFwdParams {
     stream_t stream;
 };
 
+// Keep the additional fields local to the SM90 fused kernel. The SM100
+// fused projection kernels aggregate-initialize subclasses of the base.
+struct H64FusedRopePrefillParams : SparseAttnFwdParams {
+    int64_t group_stride_rows = 0;
+    const int64_t* position_ids = nullptr;
+    const float* cos_sin = nullptr;
+    int64_t num_positions = 0;
+};
+
 // Tile scheduling metadata for split-KV decoding. Each entry describes
 // the work assignment for one SM partition (i.e. a contiguous range of requests and KV blocks).
 #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
