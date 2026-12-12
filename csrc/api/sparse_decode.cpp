@@ -697,20 +697,16 @@ sparse_attn_decode_interface(
 
 namespace {
 
-int choose_h64_compact_splits(int64_t rows, bool dual, int64_t total_blocks) {
-    int want = 1;
-    if (!dual) {
-        want = rows < 64 ? 2 : 1;
-    } else if (rows <= 8) {
-        want = 10;
-    } else if (rows <= 16) {
-        want = 6;
-    } else if (rows <= 32) {
-        want = 4;
-    } else if (rows <= 64) {
-        want = 2;
+int choose_h64_compact_splits(int64_t rows, bool dual, int64_t total_blocks, int num_sms) {
+    if (!dual || total_blocks <= 2 || rows <= 0 || num_sms <= 0) {
+        return 1;
     }
-    return static_cast<int>(std::min<int64_t>(want, std::min<int64_t>(total_blocks, 10)));
+    // Keep the attention grid within a single SM wave (rows * splits <= num_sms),
+    // and choose the smallest split count that achieves the same ceiling blocks/split.
+    const int64_t wave_cap = std::max<int64_t>(1, num_sms / rows);
+    const int64_t cap = std::min<int64_t>(wave_cap, std::min<int64_t>(total_blocks, 10));
+    const int64_t max_blocks = (total_blocks + cap - 1) / cap;
+    return static_cast<int>((total_blocks + max_blocks - 1) / max_blocks);
 }
 
 void check_compact_pool(
@@ -844,21 +840,21 @@ sparse_decode_h64_compact(
         check_compact_pool(*extra_kv, *extra_indices, *extra_topk_length, rows, 288, device);
     }
 
+    torch::stable::accelerator::DeviceGuard guard(device);
+    const Arch arch;
+    STD_TORCH_CHECK(arch.is_sm90a(), "H64 compact decode requires SM90a");
+
     const int64_t width = indices.size(1);
     const int64_t extra_width = dual ? extra_indices->size(1) : 0;
     const int64_t total_blocks = (width + extra_width) / 64;
     const int splits = num_splits > 0
         ? static_cast<int>(num_splits)
-        : choose_h64_compact_splits(rows, dual, total_blocks);
+        : choose_h64_compact_splits(rows, dual, total_blocks, arch.num_sms);
     STD_TORCH_CHECK(
         splits >= 1 && splits <= 10 && splits <= total_blocks &&
         rows * splits <= 65535,
         "Invalid H64 compact decode split count: ", splits
     );
-
-    torch::stable::accelerator::DeviceGuard guard(device);
-    const Arch arch;
-    STD_TORCH_CHECK(arch.is_sm90a(), "H64 compact decode requires SM90a");
 
     const int64_t work = splits > 1 ? rows * splits : 0;
     Tensor lse_accum = torch::stable::new_empty(q, {work, 64}, ScalarType::Float);
