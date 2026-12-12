@@ -1,5 +1,9 @@
 #include "common.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
 #include "params.h"
 
 // Current (DeepSeek V4.1) kernels and the shared decoding helpers
@@ -689,4 +693,237 @@ sparse_attn_decode_interface(
     delete impl;
 
     return {out, torch::stable::transpose(lse, 1, 2), tile_scheduler_metadata, num_splits};
+}
+
+namespace {
+
+int choose_h64_compact_splits(int64_t rows, bool dual, int64_t total_blocks) {
+    int want = 1;
+    if (!dual) {
+        want = rows < 64 ? 2 : 1;
+    } else if (rows <= 8) {
+        want = 10;
+    } else if (rows <= 16) {
+        want = 6;
+    } else if (rows <= 32) {
+        want = 4;
+    } else if (rows <= 64) {
+        want = 2;
+    }
+    return static_cast<int>(std::min<int64_t>(want, std::min<int64_t>(total_blocks, 10)));
+}
+
+void check_compact_pool(
+    const Tensor &pool,
+    const Tensor &indices,
+    const Tensor &lengths,
+    int64_t rows,
+    int64_t width_bytes,
+    int32_t device
+) {
+    KU_CHECK_NDIM(pool, 3);
+    KU_CHECK_DTYPE(pool, ScalarType::Byte);
+    STD_TORCH_CHECK(
+        pool.is_cuda() && pool.get_device_index() == device &&
+        pool.size(0) > 0 && pool.size(1) > 0 && pool.size(2) == width_bytes &&
+        pool.stride(2) == 1 && pool.stride(1) == width_bytes &&
+        pool.stride(0) >= pool.size(1) * width_bytes &&
+        pool.stride(0) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(pool.data_ptr()) % 16 == 0,
+        "Expected paged 16-byte aligned ", width_bytes, " B KV records on Q device"
+    );
+    KU_CHECK_NDIM(indices, 2);
+    KU_CHECK_DTYPE(indices, ScalarType::Int);
+    STD_TORCH_CHECK(
+        indices.is_cuda() && indices.get_device_index() == device &&
+        indices.size(0) == rows && indices.size(1) > 0 && indices.size(1) % 64 == 0 &&
+        indices.stride(1) == 1 && indices.stride(0) >= indices.size(1) &&
+        indices.stride(0) % 2 == 0 &&
+        reinterpret_cast<uintptr_t>(indices.data_ptr()) % 8 == 0,
+        "Expected int32 candidate indices padded to 64 on Q device"
+    );
+    KU_CHECK_NDIM(lengths, 1);
+    KU_CHECK_DTYPE(lengths, ScalarType::Int);
+    STD_TORCH_CHECK(
+        lengths.is_cuda() && lengths.get_device_index() == device &&
+        lengths.is_contiguous() && lengths.size(0) == rows,
+        "Expected contiguous per-row int32 lengths on Q device"
+    );
+}
+
+}  // namespace
+
+std::tuple<Tensor, Tensor>
+sparse_decode_h64_compact(
+    const Tensor &q,
+    const Tensor &kv,
+    const Tensor &indices,
+    const Tensor &topk_length,
+    const std::optional<Tensor> &extra_kv,
+    const std::optional<Tensor> &extra_indices,
+    const std::optional<Tensor> &extra_topk_length,
+    const Tensor &attn_sink,
+    const std::optional<Tensor> &positions,
+    const std::optional<Tensor> &cos_sin,
+    double sm_scale,
+    bool fuse_q_rope,
+    bool fuse_o_inv_rope,
+    int64_t num_splits,
+    const std::optional<Tensor> &out_
+) {
+    KU_CHECK_NDIM(q, 3);
+    KU_CHECK_DTYPE(q, ScalarType::BFloat16);
+    KU_CHECK_DEVICE(q);
+    KU_CHECK_CONTIGUOUS(q);
+    const int64_t rows = q.size(0);
+    KU_CHECK_SHAPE(q, rows, 64, 512);
+    STD_TORCH_CHECK(
+        reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0,
+        "Expected 16-byte aligned Q"
+    );
+    STD_TORCH_CHECK(
+        std::isfinite(sm_scale) && sm_scale > 0.0,
+        "Expected positive finite sm_scale"
+    );
+
+    const auto device = q.get_device_index();
+    KU_CHECK_SHAPE(attn_sink, 64);
+    KU_CHECK_DTYPE(attn_sink, ScalarType::Float);
+    STD_TORCH_CHECK(
+        attn_sink.is_cuda() && attn_sink.get_device_index() == device &&
+        attn_sink.is_contiguous(),
+        "Expected contiguous FP32 attn_sink[64] on Q device"
+    );
+
+    const bool dual = extra_kv.has_value();
+    STD_TORCH_CHECK(
+        extra_indices.has_value() == dual && extra_topk_length.has_value() == dual,
+        "extra_kv, extra_indices and extra_topk_length must be supplied together"
+    );
+
+    const bool need_rope = fuse_q_rope || fuse_o_inv_rope;
+    if (need_rope) {
+        STD_TORCH_CHECK(
+            positions.has_value() && cos_sin.has_value(),
+            "positions and cos_sin are required when fuse_q_rope or fuse_o_inv_rope is enabled"
+        );
+        KU_CHECK_NDIM(*positions, 1);
+        KU_CHECK_DTYPE(*positions, ScalarType::Long);
+        STD_TORCH_CHECK(
+            positions->is_cuda() && positions->get_device_index() == device &&
+            positions->is_contiguous() && positions->size(0) >= rows,
+            "Expected contiguous int64 positions with at least rows entries on Q device"
+        );
+        KU_CHECK_NDIM(*cos_sin, 2);
+        KU_CHECK_DTYPE(*cos_sin, ScalarType::Float);
+        STD_TORCH_CHECK(
+            cos_sin->is_cuda() && cos_sin->get_device_index() == device &&
+            cos_sin->is_contiguous() && cos_sin->size(0) > 0 && cos_sin->size(1) == 64,
+            "Expected contiguous FP32 cos_sin[num_positions, 64] on Q device"
+        );
+    }
+
+    Tensor out = out_.has_value()
+        ? *out_
+        : torch::stable::new_empty(q, {rows, 64, 512}, ScalarType::BFloat16);
+    KU_CHECK_SHAPE(out, rows, 64, 512);
+    KU_CHECK_DTYPE(out, ScalarType::BFloat16);
+    STD_TORCH_CHECK(
+        out.is_cuda() && out.get_device_index() == device && out.is_contiguous() &&
+        reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0,
+        "Expected contiguous 16-byte aligned BF16 output on Q device"
+    );
+    Tensor lse = torch::stable::new_empty(q, {rows, 64}, ScalarType::Float);
+
+    if (rows == 0) {
+        return {out, lse};
+    }
+
+    check_compact_pool(kv, indices, topk_length, rows, 528, device);
+    if (dual) {
+        check_compact_pool(*extra_kv, *extra_indices, *extra_topk_length, rows, 288, device);
+    }
+
+    const int64_t width = indices.size(1);
+    const int64_t extra_width = dual ? extra_indices->size(1) : 0;
+    const int64_t total_blocks = (width + extra_width) / 64;
+    const int splits = num_splits > 0
+        ? static_cast<int>(num_splits)
+        : choose_h64_compact_splits(rows, dual, total_blocks);
+    STD_TORCH_CHECK(
+        splits >= 1 && splits <= 10 && splits <= total_blocks &&
+        rows * splits <= 65535,
+        "Invalid H64 compact decode split count: ", splits
+    );
+
+    torch::stable::accelerator::DeviceGuard guard(device);
+    const Arch arch;
+    STD_TORCH_CHECK(arch.is_sm90a(), "H64 compact decode requires SM90a");
+
+    const int64_t work = splits > 1 ? rows * splits : 0;
+    Tensor lse_accum = torch::stable::new_empty(q, {work, 64}, ScalarType::Float);
+    Tensor o_accum = torch::stable::new_empty(q, {work, 64, 512}, ScalarType::Float);
+
+    H64CompactDecodeParams p{};
+    p.b = static_cast<int>(rows);
+    p.s_q = 1;
+    p.h_q = 64;
+    p.h_kv = 1;
+    p.d_qk = 512;
+    p.d_v = 512;
+    p.sm_scale = static_cast<float>(sm_scale);
+    p.sm_scale_div_log2 = p.sm_scale * static_cast<float>(LOG_2_E);
+    p.num_blocks = static_cast<int>(kv.size(0));
+    p.page_block_size = static_cast<int>(kv.size(1));
+    p.topk = static_cast<int>(width);
+    p.model_type = ModelType::V41;
+    p.extra_model_type = ModelType::V41_FP4;
+
+    p.q = static_cast<bf16*>(q.data_ptr());
+    p.kv = static_cast<bf16*>(kv.data_ptr());
+    p.indices = static_cast<int*>(indices.data_ptr());
+    p.topk_length = static_cast<int*>(topk_length.data_ptr());
+    p.attn_sink = static_cast<float*>(attn_sink.data_ptr());
+    p.lse = static_cast<float*>(lse.data_ptr());
+    p.out = static_cast<bf16*>(out.data_ptr());
+
+    p.extra_num_blocks = dual ? static_cast<int>(extra_kv->size(0)) : 0;
+    p.extra_page_block_size = dual ? static_cast<int>(extra_kv->size(1)) : 1;
+    p.extra_topk = static_cast<int>(extra_width);
+    p.extra_kv = dual ? static_cast<bf16*>(extra_kv->data_ptr()) : nullptr;
+    p.extra_indices = dual ? static_cast<int*>(extra_indices->data_ptr()) : p.indices;
+    p.extra_topk_length = dual ? static_cast<int*>(extra_topk_length->data_ptr()) : nullptr;
+
+    p.stride_q_b = p.stride_q_s_q = 64 * 512;
+    p.stride_q_h_q = 512;
+    p.stride_kv_block = int64_stride_to_int(kv.stride(0));
+    p.stride_kv_row = 528;
+    p.stride_indices_b = p.stride_indices_s_q = int64_stride_to_int(indices.stride(0));
+    p.stride_lse_b = p.stride_lse_s_q = 64;
+    p.stride_o_b = p.stride_o_s_q = 64 * 512;
+    p.stride_o_h_q = 512;
+    p.stride_extra_kv_block = dual ? int64_stride_to_int(extra_kv->stride(0)) : 0;
+    p.stride_extra_kv_row = 288;
+    p.stride_extra_indices_b = p.stride_extra_indices_s_q =
+        dual ? int64_stride_to_int(extra_indices->stride(0)) : 0;
+
+    p.num_sm = arch.num_sms;
+    p.stream = get_current_cuda_stream(q);
+    p.enable_split_kv = splits > 1;
+    p.lse_accum = lse_accum.mutable_data_ptr<float>();
+    p.o_accum = o_accum.mutable_data_ptr<float>();
+    p.stride_lse_accum_split = p.stride_lse_accum_s_q = 64;
+    p.stride_o_accum_split = p.stride_o_accum_s_q = 64 * 512;
+    p.stride_o_accum_h_q = 512;
+    p.num_sm_parts = static_cast<int>(rows * splits);
+
+    p.h64_pos = need_rope ? static_cast<const int64_t*>(positions->data_ptr()) : nullptr;
+    p.h64_rope = need_rope ? static_cast<const float*>(cos_sin->data_ptr()) : nullptr;
+    p.h64_splits = splits;
+    p.h64_rope_rows = need_rope ? static_cast<int>(cos_sin->size(0)) : 0;
+    p.h64_inverse = fuse_o_inv_rope;
+    p.h64_forward = fuse_q_rope;
+
+    legacy::sm90::decode::sparse::run_h64_compact_decode(p);
+    return {out, lse};
 }

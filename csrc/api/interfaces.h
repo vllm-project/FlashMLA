@@ -34,6 +34,24 @@ sparse_attn_decode_interface(
     const std::optional<Tensor> &out_,
     bool enable_batch_invariant);
 
+std::tuple<Tensor, Tensor>
+sparse_decode_h64_compact(
+    const Tensor &q,
+    const Tensor &kv,
+    const Tensor &indices,
+    const Tensor &topk_length,
+    const std::optional<Tensor> &extra_kv,
+    const std::optional<Tensor> &extra_indices,
+    const std::optional<Tensor> &extra_topk_length,
+    const Tensor &attn_sink,
+    const std::optional<Tensor> &positions,
+    const std::optional<Tensor> &cos_sin,
+    double sm_scale,
+    bool fuse_q_rope,
+    bool fuse_o_inv_rope,
+    int64_t num_splits,
+    const std::optional<Tensor> &out_);
+
 std::tuple<Tensor, Tensor, std::optional<Tensor>, std::optional<Tensor>>
 dense_attn_decode_interface(
     Tensor q,

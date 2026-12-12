@@ -6,6 +6,7 @@
 
 STABLE_TORCH_LIBRARY(_flashmla_C, m) {
     m.def("sparse_decode_fwd(Tensor q, Tensor kv, Tensor indices, Tensor? topk_length, Tensor? attn_sink, Tensor(a!)? tile_scheduler_metadata, Tensor(b!)? num_splits, Tensor? extra_kv, Tensor? extra_indices, Tensor? extra_topk_length, int d_v, float sm_scale, Tensor(c!)? out_=None, bool enable_batch_invariant=False) -> (Tensor(c!), Tensor, Tensor(a)?, Tensor(b)?)");
+    m.def("sparse_decode_h64_compact(Tensor q, Tensor kv, Tensor indices, Tensor topk_length, Tensor? extra_kv, Tensor? extra_indices, Tensor? extra_topk_length, Tensor attn_sink, Tensor? positions, Tensor? cos_sin, float sm_scale, bool fuse_q_rope=False, bool fuse_o_inv_rope=False, int num_splits=0, Tensor(a!)? out_=None) -> (Tensor(a!), Tensor)");
     m.def("dense_decode_fwd(Tensor q, Tensor kcache, int head_size_v, Tensor seqlens_k, Tensor block_table, float softmax_scale, bool is_causal, Tensor(a!)? tile_scheduler_metadata, Tensor(b!)? num_splits, Tensor(c!)? out_) -> (Tensor(c!), Tensor, Tensor(a)?, Tensor(b)?)");
     m.def("sparse_prefill_fwd(Tensor q, Tensor kv, Tensor indices, float sm_scale, int d_v, Tensor? attn_sink, Tensor? topk_length, Tensor(a!)? out_) -> Tensor[]");
     m.def("dense_prefill_fwd(Tensor workspace_buffer, Tensor q, Tensor k, Tensor v, Tensor cumulative_seqlen_q, Tensor cumulative_seqlen_kv, Tensor(a!) o, Tensor(b!) lse, int mask_mode_code, float softmax_scale, int max_seqlen_q, int max_seqlen_kv, bool is_varlen) -> ()");
@@ -23,6 +24,7 @@ STABLE_TORCH_LIBRARY(_flashmla_C, m) {
 
 STABLE_TORCH_LIBRARY_IMPL(_flashmla_C, CUDA, m) {
     m.impl("sparse_decode_fwd", TORCH_BOX(&sparse_attn_decode_interface));
+    m.impl("sparse_decode_h64_compact", TORCH_BOX(&sparse_decode_h64_compact));
     m.impl("dense_decode_fwd", TORCH_BOX(&dense_attn_decode_interface));
     m.impl("sparse_prefill_fwd", TORCH_BOX(&sparse_attn_prefill_interface));
     m.impl("dense_prefill_fwd", TORCH_BOX(&FMHACutlassSM100FwdRun));

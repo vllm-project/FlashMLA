@@ -193,6 +193,17 @@ struct SparseAttnDecodeParams {
     int num_sm_parts;               // Number of SM partitions for split-KV scheduling
 };
 
+// Keep SM90 H64 compact-KV decode fields in a subclass so existing aggregate
+// initializers of SparseAttnDecodeParams stay unchanged.
+struct H64CompactDecodeParams : SparseAttnDecodeParams {
+    const int64_t* h64_pos = nullptr;
+    const float* h64_rope = nullptr;
+    int h64_splits = 1;
+    int h64_rope_rows = 0;
+    bool h64_inverse = false;
+    bool h64_forward = false;
+};
+
 // Parameters for the fused Q-b-norm + Q RoPE + Core Attention Forward (prefill/decoding) + O RoPE + O Cast kernel
 template<typename Base>
 struct ParamsTemplateForFusedNormRoPEAttnRoPECast : Base {

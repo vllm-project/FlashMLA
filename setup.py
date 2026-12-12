@@ -68,6 +68,7 @@ LEGACY_KERNEL_SOURCES = [
 
     # sm90 sparse decode
     "csrc/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v4_persistent_h64.cu",
+    "csrc/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v41_compact_h64.cu",
     "csrc/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v4_persistent_h128.cu",
     "csrc/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v32_persistent_h64.cu",
     "csrc/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v32_persistent_h128.cu",
