@@ -111,6 +111,53 @@ struct CompactH64DecodeKernel {
     static_assert(NUM_M_BLOCKS == 1 && CLUSTER_SIZE == 1);
     static_assert(HEAD_DIM_K == 512 && HEAD_DIM_V == 512);
 
+    static __forceinline__ __device__ void sync_all_threads_unaligned() {
+        if constexpr (CLUSTER_SIZE == 1) {
+            // Applies the same unaligned barrier fix as FlashMLA #33 (@qimcis):
+            // the three warpgroup branches reach distinct instruction sites.
+            cutlass::arch::NamedBarrier(NUM_THREADS, NamedBarriers::batch_loop_sync)
+                .arrive_and_wait_unaligned();
+        } else {
+            ku::barrier_cluster_arrive_relaxed();
+            ku::barrier_cluster_wait_acquire();
+        }
+    }
+
+    template<typename TensorRO, typename TensorGOAccum, typename TensorSOAccum>
+    static __forceinline__ __device__ void store_o_split(
+        TensorRO &rO,
+        TensorGOAccum &gOAccum,
+        TensorSOAccum &sOutputAccumBuf,
+        float o_scales[2],
+        int num_valid_seq_q,
+        int warpgroup_idx,
+        int idx_in_warpgroup
+    ) {
+        using cutlass::arch::NamedBarrier;
+        CUTLASS_PRAGMA_UNROLL
+        for (int idx = 0; idx < size(rO); idx += 2) {
+            int row = (idx_in_warpgroup / 32) * 16 + (idx_in_warpgroup % 32 / 4) + (idx % 4 >= 2 ? 8 : 0);
+            int col = warpgroup_idx * 256 + (idx_in_warpgroup % 4) * 2 + idx / 4 * 8;
+            *(float2*)(&(sOutputAccumBuf(row, col))) = float2 {
+                rO(idx) * o_scales[idx % 4 >= 2],
+                rO(idx + 1) * o_scales[idx % 4 >= 2],
+            };
+        }
+        cutlass::arch::fence_view_async_shared();
+        NamedBarrier(256, NamedBarriers::epilogue_r2s_ready).arrive_and_wait_unaligned();
+
+        if (elect_one_sync()) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int local_row = 0; local_row < BLOCK_M / (256 / 32); ++local_row) {
+                int row = local_row * (256 / 32) + (threadIdx.x / 32);
+                if (row < num_valid_seq_q) {
+                    SM90_BULK_COPY_S2G::copy(&sOutputAccumBuf(row, _0{}), &gOAccum(row, _0{}), HEAD_DIM_V * sizeof(float));
+                }
+            }
+            cute::tma_store_arrive();
+        }
+    }
+
     template<typename TMAParams, typename Tensor0, typename Tensor2>
     static __forceinline__ __device__ void store_o_nosplit(
         Tensor0 &rO,
@@ -163,7 +210,7 @@ struct CompactH64DecodeKernel {
         }
 
         cutlass::arch::fence_view_async_shared();
-        NamedBarrier::arrive_and_wait(256, NamedBarriers::epilogue_r2s_ready);
+        NamedBarrier(256, NamedBarriers::epilogue_r2s_ready).arrive_and_wait_unaligned();
 
         if (threadIdx.x == 0) {
             SM90_TMA_STORE_5D::copy(
@@ -217,6 +264,8 @@ struct CompactH64DecodeKernel {
             cutlass::arch::fence_barrier_init();
         }
         ku::barrier_cluster_arrive_relaxed();
+        // Publish initialized barriers before any TMA load (same fix as #33).
+        ku::barrier_cluster_wait_acquire();
 
         int bar_phase_k = 0;
 
@@ -238,8 +287,6 @@ struct CompactH64DecodeKernel {
             launch_tma_copy(tma_params.tma_Q, gQ, sQ, plan.bar_q, TMA::CacheHintSm90::EVICT_FIRST);
             plan.bar_q.arrive_and_expect_tx(BLOCK_M * HEAD_DIM_K * sizeof(bf16));
         }
-
-        ku::barrier_cluster_wait_acquire();
 
         struct MainloopArgs {
             int start_block_idx, end_block_idx;
@@ -322,7 +369,7 @@ struct CompactH64DecodeKernel {
                     cute::warpgroup_wait<0>();
 
                     if (block_idx != args.start_block_idx) {
-                        NamedBarrier::arrive_and_wait(256, NamedBarriers::sScale_and_sS_free);
+                        NamedBarrier(256, NamedBarriers::sScale_and_sS_free).arrive_and_wait_unaligned();
                     }
 
                     scale_softmax_compact(
@@ -339,7 +386,7 @@ struct CompactH64DecodeKernel {
                         rO
                     );
 
-                    NamedBarrier::arrive(256, NamedBarriers::sScale_and_sS_ready);
+                    NamedBarrier(256, NamedBarriers::sScale_and_sS_ready).arrive_unaligned();
 
                     cute::warpgroup_wait<0>();
                     plan.bar_k_avail[buf_idx].arrive();
@@ -382,7 +429,7 @@ struct CompactH64DecodeKernel {
                     }
                 }
 
-                NamedBarrier::arrive_and_wait(256, NamedBarriers::oBuf_free_and_sL_ready);
+                NamedBarrier(256, NamedBarriers::oBuf_free_and_sL_ready).arrive_and_wait_unaligned();
 
                 CUTE_UNROLL
                 for (int i = 0; i < 2; ++i) {
@@ -413,10 +460,10 @@ struct CompactH64DecodeKernel {
                         Shape<Int<BLOCK_M>, Int<HEAD_DIM_V>>{},
                         make_stride(params.stride_o_accum_h_q, _1{})
                     ));
-                    Base::template store_o<false>(
-                        rO, gOAccum, sOBuf, sOAccumBuf, plan, o_scales, tma_params,
-                        batch_idx, s_q_idx, head_block_idx, num_valid_seq_q,
-                        warpgroup_idx, idx_in_warpgroup);
+                    sync_all_threads_unaligned();
+                    store_o_split(
+                        rO, gOAccum, sOAccumBuf, o_scales,
+                        num_valid_seq_q, warpgroup_idx, idx_in_warpgroup);
 
                     int i = threadIdx.x;
                     if (i < num_valid_seq_q) {
@@ -427,7 +474,7 @@ struct CompactH64DecodeKernel {
                     cute::tma_store_wait<0>();
                 }
 
-                Base::sync_all_threads_in_cluster();
+                sync_all_threads_unaligned();
             }
         } else if (warpgroup_idx == 1) {
             cutlass::arch::warpgroup_reg_dealloc<160>();
@@ -448,7 +495,7 @@ struct CompactH64DecodeKernel {
                         make_smem_ptr(plan.u.k[buf_idx].data() + (SmemLayoutV{})(_256{}, _0{})),
                         SmemLayoutHalfV{});
 
-                    NamedBarrier::arrive_and_wait(256, NamedBarriers::sScale_and_sS_ready);
+                    NamedBarrier(256, NamedBarriers::sScale_and_sS_ready).arrive_and_wait_unaligned();
 
                     float cur_scales[2];
                     *(float2*)cur_scales = *(float2*)(sScale + (idx_in_warpgroup / 4) * 2);
@@ -471,11 +518,11 @@ struct CompactH64DecodeKernel {
                     plan.bar_k_avail[buf_idx].arrive();
 
                     if (block_idx != args.end_block_idx - 1) {
-                        NamedBarrier::arrive(256, NamedBarriers::sScale_and_sS_free);
+                        NamedBarrier(256, NamedBarriers::sScale_and_sS_free).arrive_unaligned();
                     }
                 }
 
-                NamedBarrier::arrive_and_wait(256, NamedBarriers::oBuf_free_and_sL_ready);
+                NamedBarrier(256, NamedBarriers::oBuf_free_and_sL_ready).arrive_and_wait_unaligned();
 
                 float o_scales[2];
                 CUTE_UNROLL
@@ -499,14 +546,14 @@ struct CompactH64DecodeKernel {
                         Shape<Int<BLOCK_M>, Int<HEAD_DIM_V>>{},
                         make_stride(params.stride_o_accum_h_q, _1{})
                     ));
-                    Base::template store_o<false>(
-                        rO, gOAccum, sOBuf, sOAccumBuf, plan, o_scales, tma_params,
-                        batch_idx, s_q_idx, head_block_idx, num_valid_seq_q,
-                        warpgroup_idx, idx_in_warpgroup);
+                    sync_all_threads_unaligned();
+                    store_o_split(
+                        rO, gOAccum, sOAccumBuf, o_scales,
+                        num_valid_seq_q, warpgroup_idx, idx_in_warpgroup);
                     cute::tma_store_wait<0>();
                 }
 
-                Base::sync_all_threads_in_cluster();
+                sync_all_threads_unaligned();
             }
         } else {
             // Producer warpgroup: directly prefetch and unpack 528 B MXFP8 / 288 B NVFP4 rows.
@@ -634,7 +681,11 @@ struct CompactH64DecodeKernel {
                     process_one_block(block_idx, IsExtraBlock{}, IsNotFirstExtraBlock{});
                 }
 
-                Base::sync_all_threads_in_cluster();
+                if (!args.is_no_split) {
+                    sync_all_threads_unaligned();
+                }
+
+                sync_all_threads_unaligned();
             }
         }
 #else
