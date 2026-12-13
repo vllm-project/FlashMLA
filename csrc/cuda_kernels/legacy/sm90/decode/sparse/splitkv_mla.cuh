@@ -197,11 +197,12 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
         Tensor rP = partition_fragment_C(TiledMMA_QK{}, Shape<Int<BLOCK_M>, Int<TOPK_BLOCK_SIZE>>{});
         Tensor rS = make_tensor<bf16>(partition_shape_A(TiledMMA_PV_LocalP{}, Shape<Int<BLOCK_M>, Int<TOPK_BLOCK_SIZE>>{}));
 
-        int rows_per_slot = params.rows_per_slot > 0 ? params.rows_per_slot : BLOCK_M;
         int row_slots[2];
         CUTE_UNROLL
         for (int i = 0; i < 2; ++i)
-            row_slots[i] = get_AorC_row_idx(i, idx_in_warpgroup) / rows_per_slot;
+            row_slots[i] = params.rows_per_slot > 0
+                ? (head_block_idx * BLOCK_M + get_AorC_row_idx(i, idx_in_warpgroup)) / params.rows_per_slot
+                : 0;
 
         float rAttn_sink[2] = {-CUDART_INF_F, -CUDART_INF_F};
         if (params.attn_sink != nullptr) {

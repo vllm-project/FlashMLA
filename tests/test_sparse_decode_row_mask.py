@@ -51,9 +51,10 @@ def _union(idx, lens, slots):
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="row masks are SM90 only",
 )
+@pytest.mark.parametrize("h_pad,rows", [(64, 8), (128, 32)])
 @pytest.mark.parametrize("slots", [2, 4])
 @pytest.mark.parametrize("with_extra", [False, True])
-def test_row_mask_matches_unpacked(slots, with_extra):
+def test_row_mask_matches_unpacked(h_pad, rows, slots, with_extra):
     """Packing `slots` queries into one head tile with per-key slot masks must
     give each query the same output as attending its own keys unpacked."""
     torch.manual_seed(0)
@@ -62,10 +63,10 @@ def test_row_mask_matches_unpacked(slots, with_extra):
     k_cache = _make_cache(num_pages)
     extra_cache = _make_cache(num_pages) if with_extra else None
 
-    q = torch.randn(num_tokens, H_PAD, D, dtype=torch.bfloat16, device="cuda")
-    q[:, ROWS:] = 0
-    sink = torch.full((H_PAD,), float("-inf"), device="cuda")
-    sink[:ROWS] = torch.randn(ROWS, device="cuda")
+    q = torch.randn(num_tokens, h_pad, D, dtype=torch.bfloat16, device="cuda")
+    q[:, rows:] = 0
+    sink = torch.full((h_pad,), float("-inf"), device="cuda")
+    sink[:rows] = torch.randn(rows, device="cuda")
 
     idx, lens = _make_indices(num_tokens, slots, width, num_pages * PAGE)
     ex_idx, ex_lens = _make_indices(num_tokens, slots, extra_width, num_pages * PAGE)
@@ -93,7 +94,7 @@ def test_row_mask_matches_unpacked(slots, with_extra):
         return out
 
     ref = run(q.unsqueeze(1), idx, lens, sink,
-              ex_idx if with_extra else None, ex_lens if with_extra else None)[:, 0, :ROWS]
+              ex_idx if with_extra else None, ex_lens if with_extra else None)[:, 0, :rows]
 
     u_idx, u_mask, u_len = _union(idx, lens, slots)
     if with_extra:
@@ -101,16 +102,16 @@ def test_row_mask_matches_unpacked(slots, with_extra):
     else:
         eu_idx = eu_mask = eu_len = None
 
-    packed_q = torch.zeros(num_reqs, 1, H_PAD, D, dtype=torch.bfloat16, device="cuda")
-    packed_q.view(num_reqs, H_PAD // ROWS, ROWS, D)[:, :slots] = (
-        q.view(num_reqs, slots, H_PAD, D)[:, :, :ROWS]
+    packed_q = torch.zeros(num_reqs, 1, h_pad, D, dtype=torch.bfloat16, device="cuda")
+    packed_q.view(num_reqs, h_pad // rows, rows, D)[:, :slots] = (
+        q.view(num_reqs, slots, h_pad, D)[:, :, :rows]
     )
-    packed_sink = torch.full((H_PAD,), float("-inf"), device="cuda")
-    packed_sink[: slots * ROWS] = sink[:ROWS].repeat(slots)
+    packed_sink = torch.full((h_pad,), float("-inf"), device="cuda")
+    packed_sink[: slots * rows] = sink[:rows].repeat(slots)
 
     out = run(packed_q, u_idx, u_len, packed_sink, eu_idx, eu_len,
-              u_mask, eu_mask, rows_per_slot=ROWS)
-    got = out.view(num_reqs, H_PAD // ROWS, ROWS, D)[:, :slots].reshape(num_tokens, ROWS, D)
+              u_mask, eu_mask, rows_per_slot=rows)
+    got = out.view(num_reqs, h_pad // rows, rows, D)[:, :slots].reshape(num_tokens, rows, D)
     torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-2)
 
 
@@ -140,12 +141,15 @@ def _call(**kw):
         (dict(rows_per_slot=8), "requires row masks"),
         # wrong dtype
         (dict(indices_mask="bad_dtype", rows_per_slot=8), "uint8"),
+        # unaligned base pointer
+        (dict(indices_mask="unaligned", rows_per_slot=8), "2-byte aligned"),
     ],
 )
 def test_row_mask_rejects_invalid_args(kwargs, match):
     masks = {
         "mask": torch.ones(1, 1, 64, dtype=torch.uint8, device="cuda"),
         "bad_dtype": torch.ones(1, 1, 64, dtype=torch.int32, device="cuda"),
+        "unaligned": torch.ones(65, dtype=torch.uint8, device="cuda")[1:].view(1, 1, 64),
     }
     kwargs = {k: masks.get(v, v) if isinstance(v, str) else v for k, v in kwargs.items()}
     with pytest.raises(Exception, match=match):

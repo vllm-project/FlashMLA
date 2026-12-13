@@ -303,8 +303,7 @@ class Decode_Sm100_Head64_Nvfp4_Impl : public DecodeImplBase {
         DecodeFeatures::ATTN_SINK,
         DecodeFeatures::TOPK_LENGTH,
         DecodeFeatures::EXTRA_KVCACHE,
-        DecodeFeatures::EXTRA_TOPK_LENGTH,
-        DecodeFeatures::ROW_MASK
+        DecodeFeatures::EXTRA_TOPK_LENGTH
         // No BATCH_INVARIANT: this kernel always splits the KV
     )
 
@@ -515,6 +514,8 @@ sparse_attn_decode_interface(
             STD_TORCH_CHECK(mask.scalar_type() == ScalarType::Byte, "row masks must be uint8");
             STD_TORCH_CHECK(mask.dim() == 3 && mask.size(0) == idx.size(0) && mask.size(1) == idx.size(1) && mask.size(2) == idx.size(2), "row mask must match its indices in shape");
             STD_TORCH_CHECK(mask.stride(0) == idx.stride(0) && mask.stride(1) == idx.stride(1) && mask.stride(2) == 1, "row mask must share the strides of its indices");
+            STD_TORCH_CHECK(reinterpret_cast<uintptr_t>(mask.data_ptr()) % 2 == 0, "row mask data pointer must be 2-byte aligned");
+            STD_TORCH_CHECK((b <= 1 || mask.stride(0) % 2 == 0) && (s_q <= 1 || mask.stride(1) % 2 == 0), "row mask strides must be even for 2-byte vector loads");
         };
         check_mask(*indices_mask, indices);
         if (have_extra_kcache) check_mask(*extra_indices_mask, *extra_indices);

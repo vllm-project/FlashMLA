@@ -204,6 +204,7 @@ def flash_mla_with_kvcache(
     else:
         # Dense attention
         assert indices_in_kvcache is None and attn_sink is None and extra_k_cache is None and extra_indices_in_kvcache is None and topk_length is None and extra_topk_length is None, "indices_in_kvcache, attn_sink, extra_k_cache, extra_indices_in_kvcache, topk_length and extra_topk_length must be None when dense attention is used."
+        assert indices_mask is None and extra_indices_mask is None and rows_per_slot == 0, "indices_mask, extra_indices_mask and rows_per_slot are only supported for sparse attention."
         assert block_table is not None and cache_seqlens is not None, "block_table and cache_seqlens must be provided when dense attention is used."
         out, lse, new_tile_scheduler_metadata, new_num_splits = flash_mla_cuda.dense_decode_fwd(
             q, k_cache, head_dim_v,
