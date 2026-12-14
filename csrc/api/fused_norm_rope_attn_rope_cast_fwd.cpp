@@ -131,7 +131,8 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_fwd(
     bool use_packed_ue8m0,
     const std::optional<Tensor> &out_fp8_,
     const std::optional<Tensor> &out_sf_,
-    bool head_major
+    bool head_major,
+    const std::optional<Tensor> &out_bf16
 ) {
     KU_CHECK_DEVICE(q);
     torch::stable::accelerator::DeviceGuard device_guard(q.get_device_index());
@@ -213,8 +214,26 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_fwd(
     } else {
         STD_TORCH_CHECK(d_v % (num_per_channels * 4) == 0);
     }
-    auto [out_fp8, out_sf] = resolve_fp8_outputs(out_fp8_, out_sf_, q, s_q, n_wv_group,
-        wv_group_size, d_v, num_per_channels, head_major ? ScalarType::Float : ScalarType::Int);
+    Tensor out_fp8, out_sf;
+    if (out_bf16) {
+        STD_TORCH_CHECK(head_major && !out_fp8_ && !out_sf_,
+            "Grouped BF16 output requires head-major prefill and excludes FP8 buffers");
+        const auto& y = *out_bf16;
+        KU_CHECK_DEVICE(y);
+        KU_CHECK_NDIM(y, 3);
+        KU_CHECK_DTYPE(y, ScalarType::BFloat16);
+        KU_CHECK_SHAPE(y, 8, s_q, 4096);
+        STD_TORCH_CHECK(y.get_device_index() == q.get_device_index() &&
+            y.stride(2) == 1 && y.stride(1) == 4096 && y.stride(0) % 4096 == 0 &&
+            y.stride(0) >= int64_t(s_q) * 4096 && y.stride(0) < (int64_t(1) << 39) &&
+            reinterpret_cast<uintptr_t>(y.data_ptr()) % 16 == 0,
+            "Expected 16-byte aligned grouped BF16 output with full-batch group stride on Q device");
+    } else {
+        auto buffers = resolve_fp8_outputs(out_fp8_, out_sf_, q, s_q, n_wv_group,
+            wv_group_size, d_v, num_per_channels, head_major ? ScalarType::Float : ScalarType::Int);
+        out_fp8 = buffers.first;
+        out_sf = buffers.second;
+    }
     Tensor max_logits = torch::stable::new_empty(q, {s_q, h_q}, ScalarType::Float);
     Tensor lse = torch::stable::new_empty(q, {s_q, h_q}, ScalarType::Float);
     KU_CHECK_CONTIGUOUS(max_logits);
@@ -234,11 +253,11 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_fwd(
         int64_stride_to_int(kv.stride(0)), int64_stride_to_int(kv.stride(1)),
         int64_stride_to_int(indices.stride(0)), int64_stride_to_int(indices.stride(1)),
 
-        nullptr,
+        out_bf16 ? (bf16*)out_bf16->data_ptr() : nullptr,
         (float*)max_logits.data_ptr(),
         (float*)lse.data_ptr(),
 
-        // BF16 out is unused; the fused path has its own FP8 output strides.
+        // Grouped and FP8 output have their own strides.
         0, 0,
 
         SparseAttnFwdMode::Prefill,
@@ -259,13 +278,22 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_fwd(
         round_sf,
         use_packed_ue8m0,
 
-        (fp8_e4m3*)out_fp8.data_ptr(),
-        (uint32_t*)out_sf.data_ptr(),
-        (uint32_t)int64_stride_to_int(out_sf.stride(1)),
-        (uint32_t)int64_stride_to_int(out_sf.stride(2))
+        out_bf16 ? nullptr : (fp8_e4m3*)out_fp8.data_ptr(),
+        out_bf16 ? nullptr : (uint32_t*)out_sf.data_ptr(),
+        out_bf16 ? 0u : (uint32_t)int64_stride_to_int(out_sf.stride(1)),
+        out_bf16 ? 0u : (uint32_t)int64_stride_to_int(out_sf.stride(2))
     };
 
     if (head_major) {
+        if (out_bf16) {
+            if (s_q > 0) {
+                legacy::sm90::prefill::sparse_fwd::run_head_major_prefill({
+                    params, {params.token_positions, params.cos_sin_cache, nullptr, nullptr, 0, 0},
+                    out_bf16->stride(0)
+                });
+            }
+            return {*out_bf16, max_logits, lse};
+        }
         if (s_q > 0) {
             legacy::sm90::prefill::sparse_fwd::run_head_major_prefill({
                 params, {params.token_positions, params.cos_sin_cache,

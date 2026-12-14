@@ -45,9 +45,9 @@ void tma_bulk_reduce_add(void const* src_ptr, void* dst_ptr, int32_t store_bytes
                      : "memory");
 }
 
-template<int D_QK, bool HAVE_TOPK_LENGTH, bool HEAD_MAJOR>
+template<int D_QK, bool HAVE_TOPK_LENGTH, bool HEAD_MAJOR, bool GROUPED_BF16>
 template<typename TMAParams>
-__device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH, HEAD_MAJOR>::devfunc(const Params &params, const TMAParams &tma_params) {
+__device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH, HEAD_MAJOR, GROUPED_BF16>::devfunc(const Params &params, const TMAParams &tma_params) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)) || (defined(__CLION_IDE__) || defined(__VSCODE_IDE__))
     const int q_h_idx = blockIdx.x % (params.h_q/B_H);
     const int s_q_idx = blockIdx.x / (params.h_q/B_H);
@@ -66,7 +66,7 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH, HEAD_MAJOR>::devfunc(cons
     if (warp_idx == 0 && elect_one_sync()) {
         // Prefetch TMA descriptors
         cute::prefetch_tma_descriptor(tma_params.tma_Q.get_tma_descriptor());
-        if constexpr (!HEAD_MAJOR) cute::prefetch_tma_descriptor(&tma_params.tensor_map_O);
+        if constexpr (!HEAD_MAJOR || GROUPED_BF16) cute::prefetch_tma_descriptor(&tma_params.tensor_map_O);
 
         // Initialize barriers
         plan.bar_q.init(1);
@@ -231,7 +231,7 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH, HEAD_MAJOR>::devfunc(cons
             }
 
             Tensor sO = make_tensor(make_smem_ptr(plan.q_o.o.data() + warpgroup_idx*B_H*(D_V/2)), SmemLayoutOTiles<4>{});
-            if constexpr (HEAD_MAJOR) {
+            if constexpr (HEAD_MAJOR && !GROUPED_BF16) {
                 warpgroup_wait<0>();
                 if (warpgroup_idx == 0) {
                     store_head_major_prefill<0>(rO, scale_factors, params.output, s_q_idx, idx_in_warpgroup);
@@ -258,6 +258,16 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH, HEAD_MAJOR>::devfunc(cons
                 for (int i = 0; i < NUM_ELEMS_EACH_TILE; ++i) {
                     cur_rOb[i] = (bf16)(rO(tile_idx*NUM_ELEMS_EACH_TILE + i) * scale_factors[i%4>=2]);
                 }
+                if constexpr (GROUPED_BF16) {
+                    if (warpgroup_idx == 1 && tile_idx == 3) {
+                        CUTE_UNROLL
+                        for (int i = 0; i < NUM_ELEMS_EACH_TILE; i += 2) {
+                            auto& pair = *reinterpret_cast<__nv_bfloat162*>(&cur_rOb[i]);
+                            pair = inverse_rope_pair(pair, params.output, s_q_idx,
+                                (i / 4) * 4 + idx_in_warpgroup % 4);
+                        }
+                    }
+                }
                 // R -> S
                 CUTE_UNROLL
                 for (int i = 0; i < 64/16; ++i) {
@@ -270,17 +280,18 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH, HEAD_MAJOR>::devfunc(cons
                     );
                 }
                 fence_view_async_shared();
-                NamedBarrier::arrive_and_wait(128, warpgroup_idx ? NamedBarriers::warpgroup1_sync : NamedBarriers::warpgroup0_sync);
+                wait_group(128, warpgroup_idx ? NamedBarriers::warpgroup1_sync : NamedBarriers::warpgroup0_sync);
                 // S -> G
                 if (s2g_pred) {
                     int g_tile_idx = warpgroup_idx*4 + tile_idx;
-                    SM90_TMA_STORE_3D::copy(
-                        &tma_params.tensor_map_O,
-                        plan.q_o.o.data() + g_tile_idx*(B_H*64),
-                        g_tile_idx*64,
-                        q_h_idx*B_H,
-                        s_q_idx
-                    );
+                    auto* tile = plan.q_o.o.data() + g_tile_idx * (B_H * 64);
+                    if constexpr (GROUPED_BF16) {
+                        SM90_TMA_STORE_4D::copy(&tma_params.tensor_map_O, tile,
+                            g_tile_idx * 64, 0, s_q_idx, 0);
+                    } else {
+                        SM90_TMA_STORE_3D::copy(&tma_params.tensor_map_O, tile,
+                            g_tile_idx * 64, q_h_idx * B_H, s_q_idx);
+                    }
                 }
             }
             cute::tma_store_arrive();
@@ -615,8 +626,8 @@ head_major_sparse_prefill_kernel(__grid_constant__ const HeadMajorPrefillParams 
     Kernel::devfunc(params, tma_params);
 }
 
-template<int D_QK, bool HAVE_TOPK_LENGTH, bool HEAD_MAJOR>
-void KernelTemplate<D_QK, HAVE_TOPK_LENGTH, HEAD_MAJOR>::run(const Params &params) {
+template<int D_QK, bool HAVE_TOPK_LENGTH, bool HEAD_MAJOR, bool GROUPED_BF16>
+void KernelTemplate<D_QK, HAVE_TOPK_LENGTH, HEAD_MAJOR, GROUPED_BF16>::run(const Params &params) {
     KU_ASSERT(params.h_kv == 1);
     if constexpr (!HEAD_MAJOR) {
         KU_ASSERT(params.topk % (2*B_TOPK) == 0);
@@ -638,7 +649,20 @@ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH, HEAD_MAJOR>::run(const Params &param
     );
 
     CUtensorMap tensor_map_O{};
-    if constexpr (!HEAD_MAJOR) {
+    if constexpr (GROUPED_BF16) {
+        static_assert(HEAD_MAJOR && D_QK == 512);
+        // [group, query row, head-in-group, channel], innermost dimension first.
+        uint64_t size[4] = {D_V, 8, uint64_t(params.s_q), 8};
+        uint64_t stride[3] = {D_V * sizeof(bf16), 4096 * sizeof(bf16),
+                              uint64_t(params.group_stride) * sizeof(bf16)};
+        uint32_t box[4] = {64, 8, 1, 8};
+        uint32_t step[4] = {1, 1, 1, 1};
+        CUresult res = CUTLASS_CUDA_DRIVER_WRAPPER_CALL(cuTensorMapEncodeTiled)(
+            &tensor_map_O, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 4, params.out, size, stride,
+            box, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+            CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+        KU_ASSERT(res == CUresult::CUDA_SUCCESS);
+    } else if constexpr (!HEAD_MAJOR) {
         uint64_t size[3] = {D_V, (unsigned long)params.h_q, (unsigned long)params.s_q};
         uint64_t stride[2] = {D_V*sizeof(bf16), D_V*params.h_q*sizeof(bf16)};
         uint32_t box_size[3] = {64, B_H, 1};

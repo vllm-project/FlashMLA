@@ -68,7 +68,8 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_fwd(
     bool use_packed_ue8m0,
     const std::optional<Tensor> &out_fp8_,
     const std::optional<Tensor> &out_sf_,
-    bool head_major = false);
+    bool head_major = false,
+    const std::optional<Tensor> &out_bf16 = std::nullopt);
 
 std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
     const Tensor &q,

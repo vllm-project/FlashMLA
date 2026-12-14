@@ -15,7 +15,7 @@ namespace legacy::sm90::prefill::sparse_fwd {
 
 using namespace cute;
 
-template<int D_QK, bool HAVE_TOPK_LENGTH, bool HEAD_MAJOR = false>
+template<int D_QK, bool HAVE_TOPK_LENGTH, bool HEAD_MAJOR = false, bool GROUPED_BF16 = false>
 class KernelTemplate {
 public:
 

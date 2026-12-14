@@ -108,7 +108,8 @@ def prefill_head_major(
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
     out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    out_bf16: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
     """SM90 BF16 sparse prefill with fused Q RoPE, inverse O RoPE and K128 FP8 cast.
 
     Q is unrotated BF16 `[T, 64, 512]` in head order. KV is gathered,
@@ -121,7 +122,20 @@ def prefill_head_major(
     zero activations, negative infinite max logits and positive infinite LSE.
     Pass token slices of a shared activation and scale buffer in `out` to
     feed the same grouped projection as decode.
+
+    Alternatively pass an exclusive BF16 output slice [8, T, 4096] in
+    out_bf16. Its first stride may span the full batch. This returns
+    (out_bf16, None, max_logits, lse) without allocating FP8 buffers.
     """
+    if out_bf16 is not None:
+        if out is not None:
+            raise ValueError("out and out_bf16 are mutually exclusive")
+        y, high, lse = flash_mla_cuda.fused_norm_rope_attn_rope_cast_fwd(
+            q, kv, indices, sm_scale, 512, attn_sink, topk_length,
+            False, 0.0, token_positions, False, 64, cos_sin_cache,
+            8, 128, True, True, False, None, None, True, out_bf16,
+        )
+        return y, None, high, lse
     x, sf = out if out is not None else (None, None)
     x, sf, max_logits, lse = flash_mla_cuda.fused_norm_rope_attn_rope_cast_fwd(
         q, kv, indices, sm_scale, 512, attn_sink, topk_length,
