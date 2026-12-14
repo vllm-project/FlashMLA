@@ -14,7 +14,7 @@
 #include "cuda_kernels/legacy/utils.h"
 #include "components/dequant.h"
 #include "components/helpers.h"
-#include "components/fused_decode.cuh"
+#include "../../prefill/sparse/head_major_output.cuh"
 #include "config.h"
 using namespace cute;
 
@@ -211,21 +211,17 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
         return FUSED && slot ? reinterpret_cast<float*>(probability_ptr(1) + cosize_v<SmemLayoutS>) : plan.sScale;
     };
     if (warpgroup_idx == 0) {
-        // WG0 computes QK and 192 PV columns. WG1 computes the other 320.
-        cutlass::arch::warpgroup_reg_alloc<FUSED ? 184 : 192>();
+        // Equal PV halves keep two complete K128 output stripes in each consumer WG.
+        cutlass::arch::warpgroup_reg_alloc<FUSED ? 224 : 192>();
 
         TiledMMA tiled_mma_QK = TiledMMA_QK{};
         ThrMMA thr_mma_QK = tiled_mma_QK.get_slice(idx_in_warpgroup);
-        using SmallerPv = decltype(make_tiled_mma(
-            GMMA::MMA_64x192x16_F32BF16BF16_RS<GMMA::Major::K, GMMA::Major::MN>{},
-            Layout<Shape<_1, _1, _1>>{}));
-        using LocalPv = std::conditional_t<FUSED, SmallerPv, TiledMMA_PV_LocalP>;
-        TiledMMA tiled_mma_PV = LocalPv{};
+        TiledMMA tiled_mma_PV = TiledMMA_PV_LocalP{};
         ThrMMA thr_mma_PV = tiled_mma_PV.get_slice(idx_in_warpgroup);
         
         int q_phase = 0;
         float rL[2], rM[2];
-        Tensor rO = partition_fragment_C(LocalPv{}, Shape<Int<BLOCK_M>, Int<FUSED ? 192 : HEAD_DIM_V/2>>{});
+        Tensor rO = partition_fragment_C(tiled_mma_PV, Shape<Int<BLOCK_M>, Int<HEAD_DIM_V/2>>{});
         Tensor rP = partition_fragment_C(TiledMMA_QK{}, Shape<Int<BLOCK_M>, Int<TOPK_BLOCK_SIZE>>{});
         Tensor rS = make_tensor<bf16>(partition_shape_A(TiledMMA_PV_LocalP{}, Shape<Int<BLOCK_M>, Int<TOPK_BLOCK_SIZE>>{}));
 
@@ -261,7 +257,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                 auto sS = make_tensor(make_smem_ptr(probability_ptr(buf_idx)), SmemLayoutS{});
                 float* sScale = scale_ptr(buf_idx);
                 Tensor sK = make_tensor(make_smem_ptr(plan.u.k[buf_idx].data()), SmemLayoutK{});
-                Tensor sV = make_tensor(make_smem_ptr(plan.u.k[buf_idx].data()), std::conditional_t<FUSED, SmemLayoutKTilesTransposed<3>, SmemLayoutHalfV>{});
+                Tensor sV = make_tensor(make_smem_ptr(plan.u.k[buf_idx].data()), SmemLayoutHalfV{});
 
                 // Wait, issue WGMMA
                 plan.bar_k_local_ready[buf_idx].wait(bar_phase_k>>buf_idx&1);
@@ -360,9 +356,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                 }
             }
 
-            // This is a synchronization point for warpgroup 0/1.
-            // Warpgroup 0 should wait wg 1 for oBuf/oAccumBuf (overlapped with k) to be free
-            // Warpgroup 1 should wait wg 0 for sL to be ready
+            // Publish the per-head normalization factors and release the KV buffers.
             wait_consumers(NamedBarriers::oBuf_free_and_sL_ready);
 
             CUTE_UNROLL
@@ -374,9 +368,8 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
             if (FUSED || args.is_no_split) {
                 float* gSoftmaxLse = (float*)params.lse + batch_idx*params.stride_lse_b + s_q_idx*params.stride_lse_s_q + start_head_idx;	// (BLOCK_M) : (1)
                 if constexpr (FUSED) {
-                    stage_fused_output<0>(rO, sOBuf, plan.u.oBuf.data(), o_scales, tma_params.output, batch_idx, idx_in_warpgroup);
-                    write_fused_output<NamedBarriers::epilogue_r2s_ready>(
-                        plan.u.oBuf.data(), tma_params.output, batch_idx);
+                    prefill::sparse_fwd::store_head_major_prefill<0>(
+                        rO, o_scales, tma_params.output, batch_idx, idx_in_warpgroup);
                 } else {
                     bf16* o_ptr = (bf16*)params.out + batch_idx*params.stride_o_b + s_q_idx*params.stride_o_s_q + start_head_idx*params.stride_o_h_q;
                     Tensor gO = make_tensor(make_gmem_ptr(o_ptr), make_layout(
@@ -416,24 +409,16 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
             sync_all_threads_in_cluster<FUSED>();
         }
     } else if (warpgroup_idx == 1) {
-        if constexpr (FUSED) cutlass::arch::warpgroup_reg_alloc<200>();
-        else cutlass::arch::warpgroup_reg_dealloc<160>();
+        cutlass::arch::warpgroup_reg_dealloc<160>();
 
         TiledMMA tiled_mma_PV = TiledMMA_PV_RemoteP{};
         ThrMMA thr_mma_PV = tiled_mma_PV.get_slice(idx_in_warpgroup);
         Tensor rO = partition_fragment_C(tiled_mma_PV, Shape<Int<BLOCK_M>, Int<HEAD_DIM_V/2>>{});
-        using ExtraMma = decltype(make_tiled_mma(
-            GMMA::MMA_64x64x16_F32BF16BF16_SS<GMMA::Major::K, GMMA::Major::MN>{},
-            Layout<Shape<_1, _1, _1>>{}));
-        ExtraMma extra_mma;
-        auto extra_thr = extra_mma.get_slice(idx_in_warpgroup);
-        auto extra = partition_fragment_C(extra_mma, Shape<Int<BLOCK_M>, Int<64>>{});
 
         #pragma unroll 1
         for (int batch_idx = sched_meta.begin_req_idx; batch_idx <= sched_meta.end_req_idx; ++batch_idx) {
             MainloopArgs args = get_cur_req_info(batch_idx);
             cute::fill(rO, 0.);
-            if constexpr (FUSED) cute::fill(extra, 0.f);
 
             CUTE_NO_UNROLL
             for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; block_idx++) {
@@ -455,20 +440,8 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                     for (int i = 0; i < size(cur_rO); ++i) {
                         cur_rO(i) *= cur_scales[local_row_idx];
                     }
-                    if constexpr (FUSED) {
-                        auto additional = flatten(extra(make_coord(_, local_row_idx, _), _, _));
-                        CUTE_UNROLL
-                        for (int i = 0; i < size(additional); ++i) additional(i) *= cur_scales[local_row_idx];
-                    }
                 }
-                
-                if constexpr (FUSED) {
-                    auto v_extra = make_tensor(
-                        make_smem_ptr(plan.u.k[buf_idx].data() + (SmemLayoutV{})(Int<192>{}, _0{})),
-                        SmemLayoutKTilesTransposed<1>{});
-                    gemm<false, -1>(extra_mma, extra_thr.partition_fragment_A(sS),
-                                    extra_thr.partition_fragment_B(v_extra), extra);
-                }
+
                 // Issue O += S @ V, and wait
                 gemm<false, -1>(
                     tiled_mma_PV,
@@ -477,7 +450,6 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                     rO
                 );
                 cute::warpgroup_wait<0>();
-                if constexpr (FUSED) cute::warpgroup_fence_operand(extra);
                 
                 if constexpr (CLUSTER_SIZE == 2) {
                     plan.bar_k_avail[buf_idx].arrive(0, idx_in_warpgroup == 32);
@@ -503,10 +475,8 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
             int num_valid_seq_q = min(params.h_q - start_head_idx, BLOCK_M);
             if (FUSED || args.is_no_split) {
                 if constexpr (FUSED) {
-                    stage_fused_output<192>(extra, sOBuf, plan.u.oBuf.data(), o_scales, tma_params.output, batch_idx, idx_in_warpgroup);
-                    stage_fused_output<256>(rO, sOBuf, plan.u.oBuf.data(), o_scales, tma_params.output, batch_idx, idx_in_warpgroup);
-                    write_fused_output<NamedBarriers::epilogue_r2s_ready>(
-                        plan.u.oBuf.data(), tma_params.output, batch_idx);
+                    prefill::sparse_fwd::store_head_major_prefill<256>(
+                        rO, o_scales, tma_params.output, batch_idx, idx_in_warpgroup);
                 } else {
                     bf16* o_ptr = (bf16*)params.out + batch_idx*params.stride_o_b + s_q_idx*params.stride_o_s_q + start_head_idx*params.stride_o_h_q;
                     Tensor gO = make_tensor(make_gmem_ptr(o_ptr), make_layout(
@@ -726,8 +696,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                 plan.bar_k_local_ready[buf_idx].arrive();
                 bar_phase_k ^= 1 << buf_idx;
                 if constexpr (FUSED && !IS_EXTRA_BLOCK) {
-                    // The outgoing row stages BF16 in slot 0. Populate slot 1 for the incoming
-                    // row, then rendezvous with both consumers before reusing slot 0.
+                    // Prefetch the first tile of the next row before the CTA rendezvous.
                     if (block_idx == 0 && batch_idx != sched_meta.begin_req_idx)
                         sync_all_threads_in_cluster<FUSED>();
                 }
