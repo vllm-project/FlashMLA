@@ -34,6 +34,24 @@ sparse_attn_decode_interface(
     const std::optional<Tensor> &out_,
     bool enable_batch_invariant);
 
+std::tuple<Tensor, Tensor>
+sparse_decode_h64_compact(
+    const Tensor &q,
+    const Tensor &kv,
+    const Tensor &indices,
+    const Tensor &topk_length,
+    const std::optional<Tensor> &extra_kv,
+    const std::optional<Tensor> &extra_indices,
+    const std::optional<Tensor> &extra_topk_length,
+    const Tensor &attn_sink,
+    const std::optional<Tensor> &positions,
+    const std::optional<Tensor> &cos_sin,
+    double sm_scale,
+    bool fuse_q_rope,
+    bool fuse_o_inv_rope,
+    int64_t num_splits,
+    const std::optional<Tensor> &out_);
+
 std::tuple<Tensor, Tensor, std::optional<Tensor>, std::optional<Tensor>>
 dense_attn_decode_interface(
     Tensor q,
@@ -95,7 +113,8 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
     bool use_packed_ue8m0,
     const std::optional<Tensor> &out_fp8_,
     const std::optional<Tensor> &out_sf_,
-    bool head_major);
+    bool head_major,
+    int64_t num_splits = 0);
 
 std::vector<Tensor> permute_q_b_proj(
     const Tensor &q_b_proj,

@@ -41,4 +41,15 @@ __device__ __forceinline__ uint32_t k128_scale_exponent(float peak) {
     return ((__float_as_uint(fmaxf(peak, 1.e-4f) / 448.f) - 1) >> 23) + 1;
 }
 
+// Overload for callers supplying a preselected, padding-safe RoPE row.
+__device__ __forceinline__ __nv_bfloat162 inverse_rope_pair_row(
+    __nv_bfloat162 rounded, const float* row, int pair) {
+    float2 v = __bfloat1622float2(rounded);
+    float c = row[pair], s = row[32 + pair];
+    return __float22bfloat162_rn({
+        __fmaf_rn(v.x, c,  __fmul_rn(v.y, s)),
+        __fmaf_rn(v.y, c, -__fmul_rn(v.x, s)),
+    });
+}
+
 }  // namespace legacy::sm90

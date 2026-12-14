@@ -341,7 +341,8 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
     bool use_packed_ue8m0,
     const std::optional<Tensor> &out_fp8_,
     const std::optional<Tensor> &out_sf_,
-    bool head_major
+    bool head_major,
+    int64_t num_splits
 ) {
     KU_CHECK_DEVICE(q);
     torch::stable::accelerator::DeviceGuard device_guard(q.get_device_index());
@@ -472,14 +473,17 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
     if (head_major) {
         STD_TORCH_CHECK(h_q == 64 && n_wv_group == 8 && !enable_q_norm && rope_dim == 64,
             "Head-major SM90 decode requires 64 heads, 8 output groups, 64 RoPE channels and no Q norm");
-        STD_TORCH_CHECK(model_type == ModelType::V4 && extra_model_type == ModelType::V4,
-            "Head-major SM90 decode requires the 584-byte paged KV format");
+        STD_TORCH_CHECK((model_type == ModelType::V4 && extra_model_type == ModelType::V4) ||
+            (model_type == ModelType::V41 && (!have_extra_kvcache || extra_model_type == ModelType::V41_FP4)),
+            "SM90 expects 584/584 or 528/288 byte paged KV");
+        STD_TORCH_CHECK(have_extra_kvcache || !extra_topk_length.has_value(),
+            "extra_topk_length requires extra_kv");
         STD_TORCH_CHECK(cos_sin_cache.size(0) > 0);
         KU_CHECK_CONTIGUOUS(q);
         STD_TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0, "Q must be 16-byte aligned");
         auto check_cache = [](const Tensor& cache, const Tensor& slots) {
             STD_TORCH_CHECK(cache.size(0) > 0 && cache.size(1) > 0 &&
-                cache.stride(0) >= cache.size(1) * 584 && cache.stride(0) % 16 == 0 &&
+                cache.stride(0) >= cache.size(1) * cache.size(3) && cache.stride(0) % 16 == 0 &&
                 reinterpret_cast<uintptr_t>(cache.data_ptr()) % 16 == 0, "Invalid SM90 paged KV alignment or extent");
             STD_TORCH_CHECK(slots.size(1) > 0 && slots.size(1) % 64 == 0 && slots.stride(0) % 2 == 0 &&
                 reinterpret_cast<uintptr_t>(slots.data_ptr()) % 8 == 0, "SM90 index rows must be 8-byte aligned and padded to 64");
@@ -497,6 +501,8 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
 
     auto [out_fp8, out_sf] = resolve_fp8_outputs(out_fp8_, out_sf_, q, s_q, n_wv_group,
         wv_group_size, d_v, num_per_channels, head_major ? ScalarType::Float : ScalarType::Int);
+    STD_TORCH_CHECK(num_splits == 0 || (head_major && model_type == ModelType::V41),
+        "Explicit split selection requires SM90 compact KV");
     Tensor lse = torch::stable::new_empty(q, {s_q, h_q}, ScalarType::Float);
     KU_CHECK_CONTIGUOUS(lse);
 
@@ -545,6 +551,44 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
         base_params.stride_indices_b = base_params.stride_indices_s_q;
         base_params.stride_extra_indices_b = base_params.stride_extra_indices_s_q;
         base_params.stride_lse_b = base_params.stride_lse_s_q;
+        if (model_type == ModelType::V41) {
+            const int64_t ntiles = (int64_t(topk) + extra_topk) / 64;
+            STD_TORCH_CHECK(num_splits >= 0 && num_splits <= 10 && num_splits <= ntiles,
+                "Invalid compact split count");
+            STD_TORCH_CHECK(kv.scalar_type() == ScalarType::Byte &&
+                (!extra_kv || extra_kv->scalar_type() == ScalarType::Byte),
+                "Compact KV pools must use uint8 storage");
+            STD_TORCH_CHECK(indices.stride(0) >= topk &&
+                (!extra_indices || extra_indices->stride(0) >= extra_topk),
+                "Overlapping compact index rows");
+            const int splits = num_splits ? int(num_splits) :
+                legacy::sm90::decode::sparse::choose_h64_compact_splits(s_q, have_extra_kvcache, ntiles, arch.num_sms);
+            STD_TORCH_CHECK(s_q <= 65535 / splits, "Too many SM90 compact partitions");
+            H64CompactDecodeParams compact{base_params};
+            compact.h64_pos = static_cast<const int64_t*>(token_positions.data_ptr());
+            compact.h64_rope = static_cast<const float*>(cos_sin_cache.data_ptr());
+            compact.h64_rope_rows = int64_stride_to_int(cos_sin_cache.size(0));
+            compact.h64_forward = compact.h64_inverse = true;
+            compact.h64_fp8_out = static_cast<uint8_t*>(out_fp8.data_ptr());
+            compact.h64_sf = static_cast<float*>(out_sf.data_ptr());
+            compact.h64_sf_group = int64_stride_to_int(out_sf.stride(1));
+            compact.h64_sf_block = int64_stride_to_int(out_sf.stride(2));
+            compact.h64_splits = splits;
+            compact.num_sm_parts = s_q * splits;
+            compact.enable_split_kv = splits > 1;
+            Tensor partial, stats;
+            if (compact.enable_split_kv) {
+                partial = torch::stable::new_empty(q, {compact.num_sm_parts, 64, 512}, ScalarType::Float);
+                stats = torch::stable::new_empty(q, {compact.num_sm_parts, 64}, ScalarType::Float);
+                compact.o_accum = partial.mutable_data_ptr<float>();
+                compact.lse_accum = stats.mutable_data_ptr<float>();
+                compact.stride_o_accum_split = compact.stride_o_accum_s_q = 64 * 512;
+                compact.stride_o_accum_h_q = 512;
+                compact.stride_lse_accum_split = compact.stride_lse_accum_s_q = 64;
+            }
+            legacy::sm90::decode::sparse::run_h64_compact_decode(compact);
+            return {out_fp8, out_sf, lse};
+        }
         legacy::sm90::decode::sparse::run_fused_decode(base_params, {
             static_cast<const int64_t*>(token_positions.data_ptr()), static_cast<const float*>(cos_sin_cache.data_ptr()),
             static_cast<uint8_t*>(out_fp8.data_ptr()), static_cast<float*>(out_sf.data_ptr()),

@@ -23,7 +23,7 @@ __device__ __forceinline__ uint2 pack_fp8_sector(uint32_t lo, uint32_t hi, int l
 
 // Four adjacent WGMMA lanes hold two channels each in every 8-column
 // stripe of a head. A K128 scale therefore belongs to a single lane quad.
-template<int ColumnOffset, typename Fragment>
+template<int ColumnOffset, bool PreselectedRopeRow = false, typename Fragment>
 __device__ __forceinline__ void store_head_major_prefill(
     const Fragment& acc, const float norm[2], const HeadMajorFp8Args& args, int token, int tid) {
     int lane = tid % 4;
@@ -39,8 +39,12 @@ __device__ __forceinline__ void store_head_major_prefill(
                 int pos = (stripe * 16 + i) * 4 + row * 2;
                 auto pair = __float22bfloat162_rn({acc(pos) * norm[row], acc(pos + 1) * norm[row]});
                 if constexpr (ColumnOffset == 256) {
-                    if (stripe == 1 && i >= 8)
-                        pair = inverse_rope_pair(pair, args, token, (i - 8) * 4 + lane);
+                    if (stripe == 1 && i >= 8) {
+                        if constexpr (PreselectedRopeRow)
+                            pair = inverse_rope_pair_row(pair, args.cos_sin, (i - 8) * 4 + lane);
+                        else
+                            pair = inverse_rope_pair(pair, args, token, (i - 8) * 4 + lane);
+                    }
                 }
                 values[i] = pair;
                 float2 v = __bfloat1622float2(pair);

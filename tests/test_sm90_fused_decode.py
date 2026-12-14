@@ -180,13 +180,21 @@ def test_head_major_graph_reuses_sliced_outputs():
     )
 
 
-def test_head_major_rejects_other_paged_kv_formats():
+def test_head_major_accepts_compact_window_and_rejects_mixed_formats():
     from flash_mla.fused_norm_rope_attn_rope_cast import decode_head_major
 
     args, _, _ = make_case(1, extra=False)
-    args["k_cache"] = torch.zeros((24, 32, 1, 528), device="cuda", dtype=torch.uint8)
-    with pytest.raises(RuntimeError, match="584-byte"):
-        decode_head_major(**args)
+    compact = torch.zeros((24, 32, 1, 528), device="cuda", dtype=torch.uint8)
+    x, sf, _ = decode_head_major(**dict(args, k_cache=compact))
+    assert (x.float() == 0).all() and (sf == 2**-22).all()
+
+    args, _, _ = make_case(1, extra=True)
+    with pytest.raises(RuntimeError):
+        decode_head_major(**dict(args, k_cache=compact))
+    with pytest.raises(RuntimeError):
+        decode_head_major(**dict(args, k_cache=compact, extra_k_cache=compact))
+    with pytest.raises(RuntimeError):
+        decode_head_major(**dict(args, k_cache=compact[..., :288]))
 
 
 def test_head_major_requires_fp32_output_scales():

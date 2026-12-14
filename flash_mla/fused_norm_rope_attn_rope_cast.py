@@ -246,12 +246,15 @@ def decode_head_major(
     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
     extra_topk_length: Optional[torch.Tensor] = None,
     out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    num_splits: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """SM90 whole-query sparse decode with Q RoPE, inverse output RoPE and FP8 cast.
+    """SM90 sparse decode with Q RoPE, inverse output RoPE and FP8 cast.
 
     Q is contiguous BF16 [tokens, 64, 512] in ordinary head order, after any
     normalization and before RoPE. Positions index rows of the FP32 [positions, 64]
-    cosine/sine cache. Both paged KV inputs use the 584-byte format. Each int32
+    cosine/sine cache. The default 584-byte reader schedules whole queries. For 528-byte SWA
+    plus optional 288-byte compressed pages (uint8, [pages, block, 1, bytes]),
+    num_splits=0 chooses a split count using the GPU SM count. Each int32
     index row is padded to a multiple of 64; -1 masks a slot. Optional lengths
     give the valid prefix of each index row.
 
@@ -266,7 +269,7 @@ def decode_head_major(
         q, k_cache, indices_in_kvcache, sm_scale, 512, attn_sink, topk_length,
         extra_k_cache, extra_indices_in_kvcache, extra_topk_length,
         False, 0.0, token_positions, False, 64, cos_sin_cache,
-        8, 128, True, True, False, out_fp8, out_sf, True,
+        8, 128, True, True, False, out_fp8, out_sf, True, num_splits,
     )
     return x, sf, lse
 

@@ -6,6 +6,7 @@ import flash_mla
 def test_stable_extension_registers_all_public_operators():
     expected_ops = {
         "sparse_decode_fwd",
+        "sparse_decode_h64_compact",
         "dense_decode_fwd",
         "sparse_prefill_fwd",
         "dense_prefill_fwd",
