@@ -725,12 +725,26 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                     process_one_block(block_idx, IsOrigBlock{}, IsNotFirstExtraBlock{});
                 }
 
-                if (args.num_orig_kv_blocks < args.end_block_idx) {
-                    process_one_block(max(args.start_block_idx, args.num_orig_kv_blocks), IsExtraBlock{}, IsFirstExtraBlock{});
-                }
-                CUTE_NO_UNROLL
-                for (int block_idx = max(args.start_block_idx, args.num_orig_kv_blocks)+1; block_idx < args.end_block_idx; ++block_idx) {
-                    process_one_block(block_idx, IsExtraBlock{}, IsNotFirstExtraBlock{});
+                if constexpr (FUSED) {
+                    // Every fused row starts at block zero. Seed the first C2
+                    // indices here so every C2 tile uses the same loop body.
+                    static_assert(CLUSTER_SIZE == 1);
+                    if (args.num_orig_kv_blocks < args.end_block_idx) {
+                        CUTE_UNROLL
+                        for (int r = 0; r < NUM_TOKENS_PER_THREAD; ++r)
+                            nxt_token_indexs[r] = __ldg(gExtraIndices + r * NUM_TOKENS_PER_ROUND + my_token_idx_base);
+                        CUTE_NO_UNROLL
+                        for (int b = args.num_orig_kv_blocks; b < args.end_block_idx; ++b)
+                            process_one_block(b, IsExtraBlock{}, IsNotFirstExtraBlock{});
+                    }
+                } else {
+                    if (args.num_orig_kv_blocks < args.end_block_idx) {
+                        process_one_block(max(args.start_block_idx, args.num_orig_kv_blocks), IsExtraBlock{}, IsFirstExtraBlock{});
+                    }
+                    CUTE_NO_UNROLL
+                    for (int block_idx = max(args.start_block_idx, args.num_orig_kv_blocks)+1; block_idx < args.end_block_idx; ++block_idx) {
+                        process_one_block(block_idx, IsExtraBlock{}, IsNotFirstExtraBlock{});
+                    }
                 }
             }
 
