@@ -255,6 +255,51 @@ def flash_mla_sparse_fwd(
     return results
 
 
+def flash_mla_sparse_decode_h64_compact(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    topk_length: torch.Tensor,
+    attn_sink: torch.Tensor,
+    extra_kv: Optional[torch.Tensor] = None,
+    extra_indices: Optional[torch.Tensor] = None,
+    extra_topk_length: Optional[torch.Tensor] = None,
+    positions: Optional[torch.Tensor] = None,
+    cos_sin: Optional[torch.Tensor] = None,
+    sm_scale: Optional[float] = None,
+    fuse_q_rope: bool = False,
+    fuse_o_inv_rope: bool = False,
+    num_splits: int = 0,
+    out: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """SM90a 64-head WGMMA sparse decode over compact 528 B MXFP8 / 288 B NVFP4 KV.
+
+    Reads 528-byte sliding-window MXFP8 records and optional 288-byte NVFP4
+    compressed records directly in the producer warpgroup, with adaptive
+    single-wave split-KV (`num_splits=0`) and optional fused Q RoPE and output
+    inverse RoPE.
+    """
+    if sm_scale is None:
+        sm_scale = q.shape[-1] ** (-0.5)
+    return flash_mla_cuda.sparse_decode_h64_compact(
+        q,
+        kv,
+        indices,
+        topk_length,
+        extra_kv,
+        extra_indices,
+        extra_topk_length,
+        attn_sink,
+        positions,
+        cos_sin,
+        sm_scale,
+        fuse_q_rope,
+        fuse_o_inv_rope,
+        num_splits,
+        out,
+    )
+
+
 def _flash_attn_varlen_forward(
     q: torch.Tensor,
     k: torch.Tensor,
