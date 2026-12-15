@@ -115,6 +115,11 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
     // Initialize TMA barriers
     if (warp_idx == 0 && elect_one_sync()) {
         plan.bar_q.init(1);
+        if constexpr (FUSED) {
+            // The single-CTA kernel reuses the otherwise idle peer barrier.
+            static_assert(CLUSTER_SIZE == 1);
+            plan.bar_k_remote_ready[0].init(256);
+        }
         if constexpr (CLUSTER_SIZE == 2) {
             CUTE_UNROLL
             for (int i = 0; i < NUM_K_BUFS; ++i) {
@@ -200,9 +205,15 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
         return args;
     };
 
-    auto wait_consumers = [](NamedBarriers barrier) {
-        if constexpr (FUSED) NamedBarrier(256, barrier).arrive_and_wait_unaligned();
-        else NamedBarrier::arrive_and_wait(256, barrier);
+    uint32_t math_phase = 0;
+    auto wait_consumers = [&](NamedBarriers barrier) {
+        if constexpr (FUSED) {
+            plan.bar_k_remote_ready[0].arrive();
+            plan.bar_k_remote_ready[0].wait(math_phase);
+            math_phase ^= 1;
+        } else {
+            NamedBarrier::arrive_and_wait(256, barrier);
+        }
     };
     auto probability_ptr = [&](int slot) {
         return FUSED && slot ? reinterpret_cast<bf16*>(wksp_buf + sizeof(SharedMemoryPlan)) : plan.s.data();
@@ -289,7 +300,8 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                 fence_view_async_shared();
 
                 if constexpr (FUSED) {
-                    NamedBarrier(256, buf_idx ? NamedBarriers::sScale_and_sS_free : NamedBarriers::sScale_and_sS_ready).arrive_unaligned();
+                    // Publish the probability and rescale tiles to WG1 before advancing.
+                    wait_consumers(NamedBarriers::sScale_and_sS_ready);
                     CUTE_UNROLL
                     for (int row = 0; row < 2; ++row) {
                         auto o = flatten(rO(make_coord(_, row, _), _, _));
@@ -428,7 +440,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                 Tensor sV = make_tensor(make_smem_ptr(plan.u.k[buf_idx].data() + (SmemLayoutV{})(_256{}, _0{})), SmemLayoutHalfV{});
 
                 // Wait for S and sScale
-                wait_consumers(FUSED && buf_idx ? NamedBarriers::sScale_and_sS_free : NamedBarriers::sScale_and_sS_ready);
+                wait_consumers(NamedBarriers::sScale_and_sS_ready);
 
                 // Scale O
                 float cur_scales[2];
