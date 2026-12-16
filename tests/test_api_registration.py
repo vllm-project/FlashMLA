@@ -8,6 +8,8 @@ def test_stable_extension_registers_all_public_operators():
         "sparse_decode_fwd",
         "dense_decode_fwd",
         "sparse_prefill_fwd",
+        "sparse_mqa_prefill_fwd",
+        "sparse_mqa_fp8_gather_bf16",
         "dense_prefill_fwd",
         "dense_prefill_bwd",
         "fused_norm_rope_attn_rope_cast_fwd",
@@ -22,3 +24,6 @@ def test_stable_extension_registers_all_public_operators():
 
     assert missing_ops == []
     assert hasattr(flash_mla, "fused_norm_rope_attn_rope_cast")
+    assert hasattr(flash_mla, "flash_mla_sparse_mqa_fwd")
+    assert hasattr(flash_mla, "flash_mla_sparse_mqa_fp8_fwd")
+    assert hasattr(flash_mla, "sparse_mqa_fp8_gather_bf16")

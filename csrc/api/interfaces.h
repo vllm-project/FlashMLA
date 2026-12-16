@@ -17,6 +17,21 @@ std::vector<Tensor> sparse_attn_prefill_interface(
     const std::optional<Tensor> &topk_length,
     const std::optional<Tensor> &out_);
 
+std::vector<Tensor> sparse_mqa_prefill_interface(
+    const Tensor &q,
+    const Tensor &kv,
+    const Tensor &indices,
+    double sm_scale,
+    const std::optional<Tensor> &attn_sink,
+    const std::optional<Tensor> &topk_length,
+    const std::optional<Tensor> &out_,
+    int64_t num_splits);
+
+void sparse_mqa_fp8_gather_bf16_interface(
+    const Tensor &kv,
+    const Tensor &rows,
+    Tensor out);
+
 std::tuple<Tensor, Tensor, std::optional<Tensor>, std::optional<Tensor>>
 sparse_attn_decode_interface(
     const Tensor &q,
