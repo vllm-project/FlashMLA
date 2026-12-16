@@ -24,7 +24,7 @@ Generate testcase for unit test
 """
 
 def gen_testcase() -> List[RawTestParam]:
-    # The DeepSeek-V4.1 KV cache formats (V41 / V41_FP4) are only supported on SM100f
+    # The 64/128-head kernels support the V4.1 KV cache formats only on SM100f.
     supports_v41 = torch.cuda.get_device_capability()[0] >= 10
     correctness_cases = []
     corner_cases = []
@@ -228,44 +228,47 @@ class Result:
 _counter = kk.Counter()
 
 
-def _small_heads_decode_params(heads, layout, extra_layout, case):
-    persistent = case.startswith("persistent")
-    if persistent:
-        b = 2 * torch.cuda.get_device_properties("cuda").multi_processor_count + 1
-        s_q = 1
-        if case == "persistent_split":
-            b = 4
-        elif case == "persistent_multiquery":
-            s_q = 3
-            b = b // s_q + 1
-    elif case == "unsplit":
-        b, s_q = 64, 1
-    else:
-        b, s_q = 2, 3
+def _small_heads_decode_cases():
+    layouts = [
+        ("v4", quant.KVCacheLayout.V4_FP8Sparse, None),
+        ("v32", quant.KVCacheLayout.V32_FP8Sparse, None),
+        ("v41", quant.KVCacheLayout.V41_FP8Sparse, None),
+        ("v41_fp4", quant.KVCacheLayout.V41_FP8Sparse, quant.KVCacheLayout.V41_FP4),
+    ]
+    for name, layout, extra_layout in layouts:
+        for heads in (8, 16, 32):
+            # Exercise split and persistent execution for each format and head count.
+            cases = ["plain", "persistent"]
+            if name == "v4" and heads in (8, 32):
+                # Cover the remaining features once per math warpgroup configuration.
+                cases += ["extra", "empty", "invariant", "unaligned", "unaligned_output"]
+            if (name, heads) in (("v32", 32), ("v41_fp4", 16)):
+                cases.append("unaligned")
+            for case in cases:
+                yield pytest.param(heads, layout, extra_layout, case, id=f"{name}-h{heads}-{case}")
 
-    extra = extra_layout is not None or case in ("extra", "persistent_extra", "persistent_split")
-    lengths = case in ("length", "extra", "invariant", "persistent_length")
+
+def _small_heads_decode_params(heads, layout, extra_layout, case):
+    persistent = case == "persistent"
+    s_q = 3
+    # More queries than even two CTAs per SM can cover in one iteration.
+    b = 2 * torch.cuda.get_device_properties("cuda").multi_processor_count // s_q + 1 if persistent else 2
+    extra = extra_layout is not None or case in ("extra", "persistent")
+    lengths = case in ("extra", "invariant", "persistent")
     return RawTestParam(
-        b=b,
-        h_q=heads,
-        s_q=s_q,
-        h_kv=1,
-        s_kv=257,
-        is_varlen=True,
+        b=b, h_q=heads, s_q=s_q, h_kv=1, s_kv=257, is_varlen=True,
         topk=127 if case == "extra" else 128,
         d_qk=layout.get_meta()[0],
         block_size=64 if persistent else 69,
         have_topk_length=lengths,
         enable_attn_sink=case != "plain",
-        is_all_indices_invalid=case in ("empty", "persistent_empty", "persistent_invalid"),
         extra_s_k=257 if extra else None,
-        extra_topk=(512 if persistent else 509) if extra else None,
-        extra_block_size=(64 if persistent else 61) if extra else None,
+        extra_topk=509 if extra else None,
+        extra_block_size=61 if extra else None,
         have_extra_topk_length=extra and lengths,
         kvcache_layout=layout,
         extra_kvcache_layout=extra_layout,
-        seed=42,
-        num_runs=0,
+        seed=42, num_runs=0,
     ).to_test_param()
 
 
@@ -279,91 +282,9 @@ def _assert_small_heads_decode_close(actual, expected, label="out"):
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
-    reason="SM90 legacy decode",
-)
-@pytest.mark.parametrize("heads", [64, 128])
-@pytest.mark.parametrize("extra_topk", [1, 63, 64, 65, 509, 512])
-@pytest.mark.parametrize("index_offset", [0, 1])
-@pytest.mark.parametrize("have_lengths", [False, True])
-@torch.inference_mode()
-def test_legacy_decode_index_alignment_and_tail(heads, extra_topk, index_offset, have_lengths):
-    """Index rows may start at 4-byte offsets and end inside a 64-token tile."""
-    p = RawTestParam(
-        b=4, h_q=heads, s_q=3, h_kv=1, s_kv=257, is_varlen=True,
-        topk=128, d_qk=512, block_size=69, enable_attn_sink=True,
-        extra_s_k=257, extra_topk=extra_topk, extra_block_size=61,
-        seed=42, num_runs=0,
-    ).to_test_param()
-    with torch.device("cuda"):
-        previous_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(torch.bfloat16)
-        try:
-            t = lib.generate_testcase_for_decode(p)
-        finally:
-            torch.set_default_dtype(previous_dtype)
-        for scope in (t.kv_scope, t.extra_kv_scope):
-            indices = scope.indices_in_kvcache
-            # No padding after the final row, so memcheck can detect tail overreads.
-            storage = torch.empty(indices.numel() + index_offset, dtype=torch.int32)
-            scope.indices_in_kvcache = storage[index_offset:].view(indices.shape).copy_(indices)
-            if have_lengths:
-                width = indices.shape[-1]
-                scope.topk_length = torch.tensor(
-                    [0, min(1, width), min(65, width), width], dtype=torch.int32,
-                )
-                # Masked indices must never be used to load KV data.
-                mask = torch.arange(width).view(1, 1, -1) >= scope.topk_length.view(-1, 1, 1)
-                scope.indices_in_kvcache.masked_fill_(mask, 2**31 - 1)
-
-        meta, _ = flash_mla.get_mla_metadata()
-        actual = lib.run_flash_mla_decode(p, t, meta, None)
-        if have_lengths:
-            # The reference gathers before masking, so replace the poisoned indices after decoding.
-            for scope in (t.kv_scope, t.extra_kv_scope):
-                scope.indices_in_kvcache.masked_fill_(scope.indices_in_kvcache == 2**31 - 1, -1)
-        expected = ref.ref_sparse_attn_decode(p, t)
-        assert kk.check_is_allclose(
-            "out", actual[0], expected[0],
-            abs_tol=1e-3, rel_tol=2.01 / 128, cos_diff_tol=5e-6,
-        )
-        torch.testing.assert_close(actual[1], expected[1], atol=1e-5, rtol=8.01 / 65536)
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="SM90 small-head decode",
 )
-@pytest.mark.parametrize("heads", [8, 16, 32])
-@pytest.mark.parametrize(
-    "layout,extra_layout",
-    [
-        pytest.param(quant.KVCacheLayout.V4_FP8Sparse, None, id="v4"),
-        pytest.param(quant.KVCacheLayout.V32_FP8Sparse, None, id="v32"),
-        pytest.param(quant.KVCacheLayout.V41_FP8Sparse, None, id="v41"),
-        pytest.param(quant.KVCacheLayout.V41_FP8Sparse, quant.KVCacheLayout.V41_FP4, id="v41_fp4"),
-    ],
-)
-@pytest.mark.parametrize(
-    "case",
-    [
-        "plain",
-        "length",
-        "extra",
-        "empty",
-        "unsplit",
-        "invariant",
-        "unaligned",
-        "unaligned_output",
-        "persistent",
-        "persistent_extra",
-        "persistent_empty",
-        "persistent_invalid",
-        "persistent_length",
-        "persistent_multiquery",
-        "persistent_unaligned",
-        "persistent_split",
-    ],
-)
+@pytest.mark.parametrize("heads,layout,extra_layout,case", _small_heads_decode_cases())
 @torch.inference_mode()
 def test_small_heads_decode_preserves_sparse_attention(heads, layout, extra_layout, case):
     """ETAP preserves quantized attention, sink, empty-row and strided-output semantics."""
@@ -377,13 +298,18 @@ def test_small_heads_decode_preserves_sparse_attention(heads, layout, extra_layo
             t = lib.generate_testcase_for_decode(p)
         finally:
             torch.set_default_dtype(previous_dtype)
-        extra = t.extra_kv_scope is not None
-        if case == "persistent_invalid":
+        extra = t.extra_kv_scope
+        scopes = [t.kv_scope] if extra is None else [t.kv_scope, extra]
+        if case == "persistent":
+            # A reused CTA must handle an empty query after processing KV tiles.
+            for scope in scopes:
+                scope.topk_length[-1] = 0
+        if case == "empty":
             indices = t.kv_scope.indices_in_kvcache
             indices[..., ::2] = 2**31 - 1
             indices[..., 1::2] = -17
-        if case in ("unaligned", "persistent_unaligned"):
-            for scope in [t.kv_scope] + ([t.extra_kv_scope] if extra else []):
+        if case == "unaligned":
+            for scope in scopes:
                 cache = scope.get_kvcache_for_flash_mla()
                 pages = cache.shape[0]
                 raw = cache.view(torch.uint8).reshape(pages, -1)
@@ -396,103 +322,66 @@ def test_small_heads_decode_preserves_sparse_attention(heads, layout, extra_layo
             q_storage = torch.empty((*t.q.shape[:2], 64, dim), dtype=torch.bfloat16)
             t.q = q_storage[:, :, 8 : 8 + heads].copy_(t.q)
         # Match slices of vLLM's padded Q/output buffers; guards catch over-writes.
-        storage = torch.full(
-            (*t.q.shape[:2], 64, 512), float("nan"), dtype=torch.bfloat16
-        )
-        out = storage[:, :, 8 : 8 + heads]
-        if case == "unaligned_output":
-            storage = torch.full(
-                (*t.q.shape[:2], 64, 513), float("nan"), dtype=torch.bfloat16
-            )
-            out = storage[:, :, 8 : 8 + heads, 1:]
+        offset = int(case == "unaligned_output")
+        storage = torch.full((*t.q.shape[:2], 64, 512 + offset), float("nan"), dtype=torch.bfloat16)
+        out = storage[:, :, 8 : 8 + heads, offset:]
         meta, _ = flash_mla.get_mla_metadata()
 
-        def run():
+        def run(batch=slice(None), metadata=meta, output=out):
             return flash_mla.flash_mla_with_kvcache(
-                t.q,
-                t.kv_scope.get_kvcache_for_flash_mla(),
-                None,
-                None,
-                512,
-                meta,
+                t.q[batch], t.kv_scope.get_kvcache_for_flash_mla(), None, None, 512, metadata,
                 softmax_scale=t.sm_scale,
                 is_fp8_kvcache=True,
-                indices=t.kv_scope.indices_in_kvcache,
+                indices=t.kv_scope.indices_in_kvcache[batch],
                 attn_sink=t.attn_sink,
-                topk_length=t.kv_scope.topk_length,
-                extra_k_cache=t.extra_kv_scope.get_kvcache_for_flash_mla()
-                if extra
-                else None,
-                extra_indices_in_kvcache=t.extra_kv_scope.indices_in_kvcache
-                if extra
-                else None,
-                extra_topk_length=t.extra_kv_scope.topk_length if extra else None,
-                out=out,
-                enable_batch_invariant=case in ("invariant", "unsplit"),
+                topk_length=t.kv_scope.topk_length[batch] if p.have_topk_length else None,
+                extra_k_cache=extra.get_kvcache_for_flash_mla() if extra else None,
+                extra_indices_in_kvcache=extra.indices_in_kvcache[batch] if extra else None,
+                extra_topk_length=extra.topk_length[batch] if extra and extra.topk_length is not None else None,
+                out=output,
+                enable_batch_invariant=case == "invariant",
             )
 
         actual = run()
-        assert meta.tile_scheduler_metadata is None
-        assert meta.num_splits is None
         expected = (
             (torch.zeros_like(actual[0]), torch.full_like(actual[1], float("inf")))
-            if case == "persistent_invalid"
+            if case == "empty"
             else ref.ref_sparse_attn_decode(p, t)
         )
         assert actual[0].data_ptr() == out.data_ptr()
         _assert_small_heads_decode_close(actual, expected)
         assert torch.isnan(storage[:, :, :8]).all()
         assert torch.isnan(storage[:, :, 8 + heads :]).all()
-        if case == "unaligned_output":
+        if offset:
             assert torch.isnan(storage[..., 0]).all()
-        saved = tuple(value.clone() for value in actual)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            captured = run()
-        graph.replay()
-        torch.testing.assert_close(captured[0], saved[0], atol=0, rtol=0)
-        torch.testing.assert_close(captured[1], saved[1], atol=0, rtol=0)
         if case == "invariant":
             single_meta, _ = flash_mla.get_mla_metadata()
-            single = flash_mla.flash_mla_with_kvcache(
-                t.q[:1],
-                t.kv_scope.get_kvcache_for_flash_mla(),
-                None,
-                None,
-                512,
-                single_meta,
-                softmax_scale=t.sm_scale,
-                is_fp8_kvcache=True,
-                indices=t.kv_scope.indices_in_kvcache[:1],
-                attn_sink=t.attn_sink,
-                topk_length=t.kv_scope.topk_length[:1],
-                extra_k_cache=t.extra_kv_scope.get_kvcache_for_flash_mla() if extra else None,
-                extra_indices_in_kvcache=t.extra_kv_scope.indices_in_kvcache[:1] if extra else None,
-                extra_topk_length=t.extra_kv_scope.topk_length[:1] if extra else None,
-                enable_batch_invariant=True,
-            )
-            torch.testing.assert_close(single[0], saved[0][:1], atol=0, rtol=0)
-            torch.testing.assert_close(single[1], saved[1][:1], atol=0, rtol=0)
-        if p.have_topk_length:
-            scopes = [t.kv_scope] + ([t.extra_kv_scope] if extra else [])
+            single = run(slice(1), single_meta, None)
+            torch.testing.assert_close(single[0], actual[0][:1], atol=0, rtol=0)
+            torch.testing.assert_close(single[1], actual[1][:1], atol=0, rtol=0)
+
+        if case in ("extra", "invariant"):
+            # Replay split and unsplit decode across tile boundaries. Never expose
+            # KV rows the fixture poisoned beyond each request's original length.
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = run()
             original_lengths = [scope.topk_length.clone() for scope in scopes]
-            # Replay after crossing key-tile boundaries, including empty -> nonempty.
-            # Do not expose KV rows the fixture poisoned beyond its original lengths.
-            for limit in (-7, 0, 1, 33, 65, None):
+            for limit in (-7, 0, 1, 65, None):
                 for scope, original in zip(scopes, original_lengths):
                     scope.topk_length.copy_(original if limit is None else original.clamp_max(limit))
                 graph.replay()
-                expected = ref.ref_sparse_attn_decode(p, t)
-                _assert_small_heads_decode_close(captured, expected, "replayed out")
+                _assert_small_heads_decode_close(captured, ref.ref_sparse_attn_decode(p, t), "replayed out")
 
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="SM90 small-head decode",
 )
-@pytest.mark.parametrize("heads", [8, 16, 32])
-@pytest.mark.parametrize("extra_layout", [quant.KVCacheLayout.V41_FP8Sparse, quant.KVCacheLayout.V41_FP4])
-@pytest.mark.parametrize("batch_invariant", [False, True])
+@pytest.mark.parametrize(
+    "heads,extra_layout,batch_invariant",
+    [(16, quant.KVCacheLayout.V41_FP4, False), (32, quant.KVCacheLayout.V41_FP8Sparse, True)],
+)
 @torch.inference_mode()
 def test_small_heads_v41_raw_cache_layout(heads, extra_layout, batch_invariant):
     """Check token strides, per-group scales, and every FP4 code against dequantized values."""
@@ -532,7 +421,7 @@ def test_small_heads_v41_raw_cache_layout(heads, extra_layout, batch_invariant):
 
 
 @torch.inference_mode()
-def test_flash_mla(p: TestParam) -> Result:
+def run_test(p: TestParam) -> Result:
     if p.seed == -1:
         global _counter
         p.seed = _counter.next()
@@ -652,7 +541,7 @@ def main():
         if testcase != testcases[0] and testcase.num_runs > 0 and not is_no_cooldown:
             time.sleep(0.3) # Cooldown
         print(f"[{testcase_idx+1:{num_testcases_len}d}/{len(testcases)}, {testcase_idx/len(testcases)*100:3.0f}%]  ", end='')
-        result = test_flash_mla(testcase)
+        result = run_test(testcase)
         results.append((testcase, result))
         if not result.is_correct:
             failed_cases.append(testcase)

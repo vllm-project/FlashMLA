@@ -7,8 +7,8 @@
 
 namespace legacy::sm90::decode::sparse {
 
-constexpr int etap_decode_ctas_per_sm(ModelType model_type, int heads) {
-    return model_type == ModelType::V4 && heads == 8 ? 2 : 1;
+constexpr int etap_decode_ctas_per_sm(int heads) {
+    return heads <= 16 ? 2 : 1;
 }
 
 inline bool etap_decode_combine_output_is_aligned(const SparseAttnDecodeParams& params) {
@@ -26,7 +26,7 @@ inline int etap_decode_num_splits(const SparseAttnDecodeParams& params, bool for
     const int queries = params.b * params.s_q;
     // Expose individual tiles at low query concurrency. Round the CTA target
     // down so a nearly full wave does not require another persistent iteration.
-    const int ctas = params.num_sm * etap_decode_ctas_per_sm(params.model_type, params.h_q);
+    const int ctas = params.num_sm * etap_decode_ctas_per_sm(params.h_q);
     return std::min(tiles, std::clamp(ctas / queries, 1, 32));
 }
 
