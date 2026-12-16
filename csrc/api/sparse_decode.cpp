@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <array>
+#include <utility>
+
 #include "common.h"
 
 #include "params.h"
@@ -565,6 +569,21 @@ sparse_attn_decode_interface(
         using namespace legacy::sm90::decode::sparse;
         STD_TORCH_CHECK(model_type == ModelType::V4 || model_type == ModelType::V32 || model_type == ModelType::V41,
                         "SM90 small-head sparse decode requires V3.2, V4 or V4.1 FP8 KV cache");
+
+        if (out_.has_value() && !out.is_contiguous()) {
+            // Accept padded, sliced and permuted rows when each dimension
+            // advances past the full span of the faster-varying dimensions.
+            std::array<std::pair<int64_t, int64_t>, 3> axes{{
+                {out.stride(0), b}, {out.stride(1), s_q}, {out.stride(2), h_q}
+            }};
+            std::sort(axes.begin(), axes.end());
+            int64_t span = d_v;
+            for (auto [stride, size] : axes) {
+                if (size <= 1) continue;
+                STD_TORCH_CHECK(stride >= span, "out must not have overlapping rows");
+                span += (size - 1) * stride;
+            }
+        }
 
         // ETAP assigns a fixed number of splits per request and writes its own offsets.
         const bool force_unsplit = enable_batch_invariant || !etap_decode_combine_output_is_aligned(params);

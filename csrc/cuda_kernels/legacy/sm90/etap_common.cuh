@@ -156,7 +156,7 @@ static __device__ __forceinline__ void init_barriers(SharedMemoryPlan& plan) {
 
 // The producer signals bar_q_ready once Q is in shared memory.
 static __device__ __forceinline__ void load_q(
-    SharedMemoryPlan& plan, const bf16* q, int stride_q_h_q, int tid
+    SharedMemoryPlan& plan, const bf16* q, int64_t stride_q_h_q, int tid
 ) {
     Tensor sQ = make_tensor(make_smem_ptr(plan.q.data()), SmemLayoutQ{});
     if (stride_q_h_q % 8 == 0 && (reinterpret_cast<uintptr_t>(q) & 15) == 0) {

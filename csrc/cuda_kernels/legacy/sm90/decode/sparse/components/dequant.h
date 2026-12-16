@@ -33,6 +33,18 @@ bf16x8 cvt_fp8x8_bf16x8(const fp8x8 &inputs, const __nv_bfloat162 &scale_bf162) 
     return result;
 }
 
+// V3.2 stores FP32 scales. Round once, after multiplying by the scale.
+__device__ __forceinline__
+bf16x8 cvt_fp8x8_bf16x8(const fp8x8 &inputs, float scale) {
+    const float4 lo = (float4)inputs.lo, hi = (float4)inputs.hi;
+    return {
+        __float22bfloat162_rn({lo.x*scale, lo.y*scale}),
+        __float22bfloat162_rn({lo.z*scale, lo.w*scale}),
+        __float22bfloat162_rn({hi.x*scale, hi.y*scale}),
+        __float22bfloat162_rn({hi.z*scale, hi.w*scale})
+    };
+}
+
 // Hopper has no native e2m1 conversion. Expand each nibble directly to BF16.
 __device__ __forceinline__
 bf16x8 cvt_fp4x8_bf16x8(uint32_t inputs, const __nv_bfloat162 &scale_bf162) {

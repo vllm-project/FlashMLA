@@ -79,13 +79,17 @@ def flash_mla_with_kvcache(
     """
     Arguments:
         q: (batch_size, seq_len_q, num_heads_q, head_dim).
+                Sparse decode on SM90 accepts 8, 16 or 32 query heads for V3.2, V4 and V4.1,
+                and 64 or 128 for V3.2 and V4. SM100 accepts 64 or 128.
         k_cache: (num_blocks, page_block_size, num_heads_k, head_dim).
                 Different modes (including fp8/bf16, and sparsity) has different KV cache layouts. See comments below for details.
                 The KV cache must be contiguously valid for sparse attention on sm100. Here "contiguously valid" means that every byte, from the very beginning of the KV cache, till the last byte in the KV cache, is valid memory address to visit (i.e. won't IMA). In other words, the KV cache could be a slice of a larger array, but cannot be a list of disjoint memory blocks.
         block_table: (batch_size, max_num_blocks_per_seq), torch.int32. Can be None when sparse attention is used.
         cache_seqlens: (batch_size), torch.int32. Can be None when sparse attention is used.
         head_dim_v: Head_dim of v. Must be 512
-        sched_meta: FlashMLASchedMeta, return by get_mla_metadata. You may reuse the same sched_meta across different invocations, but only when the tensor shapes and the values of cache_seqlens, topk_length, and extra_topk_length remain the same.
+        tile_scheduler_metadata: FlashMLASchedMeta returned by get_mla_metadata. Reuse it with the same
+                tensor shapes and lengths. SM90 sparse decode with 8/16/32 heads reads topk_length and
+                extra_topk_length on every call, so their values may change even during CUDA graph replay.
         num_splits_placeholder: must be "None" (to be compatible with the old interface).
         softmax_scale: float. The scaling of QK^T before applying softmax. Default to 1 / sqrt(head_dim_k).
         causal: bool. Whether to apply causal attention mask. Only valid for dense attention
@@ -98,9 +102,11 @@ def flash_mla_with_kvcache(
         topk_length/extra_topk_length: (batch_size, ), torch.int32. If provided, only the leftmost topk_length indices will be processed. Useful when the actual topk for different queries are different so that we can save some computation, compared to masking.
         enable_batch_invariant: bool. If True, split-KV decoding is disabled so that the result does not
                 depend on how the batch is partitioned. It must keep the same value across every reuse of
-                a given sched_meta. The SM90 kernels and the NVFP4 cache have no unsplit path and reject
-                it.
-        out: Optional pre-allocated output tensor with shape (batch_size, seq_len_q, num_heads_q, head_dim_v), same dtype as q, and contiguous. If provided, the result will be written into this buffer to avoid allocation. For dense attention, only num_heads_k == 1 (MLA) is supported.
+                a given sched_meta. SM90 sparse decode with 64/128 heads and the NVFP4 cache reject it.
+        out: Optional pre-allocated output tensor with shape (batch_size, seq_len_q, num_heads_q, head_dim_v)
+                and the same dtype as q. SM90 sparse decode with 8/16/32 heads accepts padded, sliced or
+                permuted rows with a contiguous last dimension and no overlap. Use contiguous output for
+                other paths. For dense attention, only num_heads_k == 1 (MLA) is supported.
     
     For DeepSeek V3, DeepSeek V3.1, and DeepSeek V3.2:
         head_dim should be 576 while head_dim_v should be 512.

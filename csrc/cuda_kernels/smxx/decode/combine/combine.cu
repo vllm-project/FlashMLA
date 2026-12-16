@@ -172,7 +172,8 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const SparseAttnDecodeParams para
         }
         
         const int h_q_idx = h_block_idx*BLOCK_SIZE_M + warp_idx;
-        bf16* o_ptr = params.out + batch_idx*params.stride_o_b + s_q_idx*params.stride_o_s_q + h_q_idx*params.stride_o_h_q;
+        bf16* o_ptr = params.out + int64_t(batch_idx)*params.stride_o_b
+            + int64_t(s_q_idx)*params.stride_o_s_q + int64_t(h_q_idx)*params.stride_o_h_q;
 
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < ELEMS_PER_THREAD; ++i) {

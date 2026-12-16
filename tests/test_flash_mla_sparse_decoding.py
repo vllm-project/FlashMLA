@@ -211,6 +211,16 @@ def gen_testcase() -> List[RawTestParam]:
                      kvcache_layout=quant.KVCacheLayout.V32_NVFP4_FP8ROPE)
         for h_q in [64, 128]
     ]
+    if torch.cuda.get_device_capability()[0] == 9:
+        # The NVFP4 kernel only runs on SM100. Compare native V3.2 head counts
+        # with the 64-head path at both low and high query concurrency.
+        performance_cases = [
+            p for p in performance_cases if p.kvcache_layout != quant.KVCacheLayout.V32_NVFP4_FP8ROPE
+        ] + [
+            RawTestParam(b, h_q, 1, 1, 8192, False, topk=2048, d_qk=576, seed=42)
+            for b in (1, 8, 64, 256)
+            for h_q in (8, 16, 32, 64)
+        ]
 
     return correctness_cases + corner_cases + performance_cases
 
@@ -280,10 +290,13 @@ def _assert_small_heads_decode_close(actual, expected, label="out"):
     torch.testing.assert_close(actual[1], expected[1], atol=1e-5, rtol=8.01 / 65536)
 
 
-@pytest.mark.skipif(
+sm90_small_heads = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="SM90 small-head decode",
 )
+
+
+@sm90_small_heads
 @pytest.mark.parametrize("heads,layout,extra_layout,case", _small_heads_decode_cases())
 @torch.inference_mode()
 def test_small_heads_decode_preserves_sparse_attention(heads, layout, extra_layout, case):
@@ -374,10 +387,90 @@ def test_small_heads_decode_preserves_sparse_attention(heads, layout, extra_layo
                 _assert_small_heads_decode_close(captured, ref.ref_sparse_attn_decode(p, t), "replayed out")
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
-    reason="SM90 small-head decode",
-)
+@sm90_small_heads
+@pytest.mark.parametrize("axis", [0, 1, 2], ids=["batch", "sequence", "head"])
+@pytest.mark.parametrize("partial", [False, True], ids=["broadcast", "partial"])
+def test_small_heads_decode_rejects_overlapping_output(axis, partial):
+    with torch.device("cuda"):
+        q = torch.zeros((2, 3, 8, 512), dtype=torch.bfloat16)
+        kv = torch.zeros((1, 1, 1, 528), dtype=torch.uint8)
+        indices = torch.zeros((2, 3, 128), dtype=torch.int32)
+        stride = list(q.stride())
+        stride[axis] = stride[axis] - 1 if partial else 0
+        out = torch.empty_like(q).as_strided(q.shape, stride)
+        with pytest.raises(RuntimeError, match="overlapping rows"):
+            flash_mla.flash_mla_with_kvcache(
+                q, kv, None, None, 512, flash_mla.get_mla_metadata()[0],
+                is_fp8_kvcache=True, indices=indices, out=out,
+            )
+
+
+@sm90_small_heads
+@torch.inference_mode()
+def test_small_heads_decode_large_strides():
+    """Q and output strides fit int32, but the offset of head 4 does not."""
+    if torch.cuda.mem_get_info()[0] < 14 * 2**30:
+        pytest.skip("Needs room for a 12 GiB strided allocation")
+    with torch.device("cuda"):
+        # Keep four guard rows before the view so even a wrapped offset lands
+        # in this allocation. Only touch the beginning of each 1 GiB row.
+        step = 1 << 29
+        rows = torch.empty((12, step), dtype=torch.bfloat16)[:, :1032]
+        shape, strides = (1, 1, 8, 512), (4096, 4096, step, 1)
+        # A single valid token with K = V = [1, 0, ...] makes LSE equal Q[..., 0].
+        kv = torch.zeros((1, 1, 1, 528), dtype=torch.uint8)
+        kv[..., 0] = 0x38
+        kv[..., 512:] = 127
+        indices = torch.full((1, 1, 128), -1, dtype=torch.int32)
+        indices[..., 0] = 0
+        expected = torch.arange(1, 9, dtype=torch.float32)
+        for offset in (0, 1):  # Vector and scalar Q loads.
+            rows.fill_(-2)
+            q = rows[4:, offset:].as_strided(shape, strides)
+            q.zero_()
+            q[0, 0, :, 0] = expected
+            out = rows[4:, 520:].as_strided(shape, strides)
+            _, lse = flash_mla.flash_mla_with_kvcache(
+                q, kv, None, None, 512, flash_mla.get_mla_metadata()[0],
+                is_fp8_kvcache=True, indices=indices, softmax_scale=1.0, out=out,
+            )
+            torch.testing.assert_close(lse.flatten(), expected)
+            assert (rows[:4] == -2).all()
+            assert (out[..., 0] == 1).all() and (out[..., 1:] == 0).all()
+
+
+@sm90_small_heads
+@pytest.mark.parametrize("unaligned_extra", [False, True])
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@torch.inference_mode()
+def test_small_heads_v32_fp32_scales(unaligned_extra, batch_invariant):
+    """Multiply by each FP32 scale before rounding the dequantized row to BF16."""
+    with torch.device("cuda"):
+        kv = torch.zeros((1, 1, 1, 656), dtype=torch.uint8)
+        kv[..., :512].view(torch.float8_e4m3fn).copy_(torch.full((512,), 192.0))
+        scales = torch.tensor([0.003, 0.002, 0.001, 0.004], dtype=torch.float32)
+        kv[..., 512:528].view(torch.float32).copy_(scales)
+        row = quant.dequantize_k_cache(kv, quant.KVCacheLayout.V32_FP8Sparse)[0, 0, 0]
+        extra = kv
+        if unaligned_extra:
+            extra = torch.empty(657, dtype=torch.uint8)[1:].view_as(kv).copy_(kv)
+
+        q = torch.zeros((2, 3, 32, 576), dtype=torch.bfloat16)
+        q[..., :128] = 1
+        out = torch.empty((3, 2, 32, 512), dtype=q.dtype).transpose(0, 1)
+        indices = torch.full((2, 3, 1), -1, dtype=torch.int32)
+        _, lse = flash_mla.flash_mla_with_kvcache(
+            q, kv, None, None, 512, flash_mla.get_mla_metadata()[0],
+            is_fp8_kvcache=True, indices=indices, out=out,
+            extra_k_cache=extra, extra_indices_in_kvcache=torch.zeros_like(indices),
+            enable_batch_invariant=batch_invariant,
+        )
+        torch.testing.assert_close(out, row[:512].expand_as(out), atol=0, rtol=0)
+        expected_lse = row[:128].float().sum() * q.size(-1) ** -0.5
+        torch.testing.assert_close(lse, expected_lse.expand_as(lse), atol=1e-5, rtol=0)
+
+
+@sm90_small_heads
 @pytest.mark.parametrize(
     "heads,extra_layout,batch_invariant",
     [(16, quant.KVCacheLayout.V41_FP4, False), (32, quant.KVCacheLayout.V41_FP8Sparse, True)],

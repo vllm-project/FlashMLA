@@ -15,11 +15,15 @@ namespace legacy::sm90::decode::sparse {
 
 using namespace cute;
 
+__host__ __device__ inline bool etap_pages_aligned(const void* cache, int page_stride) {
+    return (reinterpret_cast<uintptr_t>(cache) & 15) == 0 && page_stride % 16 == 0;
+}
+
 // One producer gathers and dequantizes paged KV. Each math warpgroup owns
 // a KV buffer and an online softmax state; two groups merge in the epilogue.
 // Up to 16 heads use one math group so two CTAs, and two producers, reside on each SM.
 // SplitKV keeps partial outputs and log2 LSE in FP32 for the shared combine.
-template<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE, int H, bool SPLIT>
+template<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE, int H, bool SPLIT, bool ALIGNED_V32>
 struct EtapDecodeKernel {
 
 static_assert(MODEL_TYPE == ModelType::V4 || MODEL_TYPE == ModelType::V32 || MODEL_TYPE == ModelType::V41);
@@ -27,16 +31,18 @@ static_assert(is_valid_kv_format_pair(MODEL_TYPE, EXTRA_MODEL_TYPE));
 using Format = KVCacheFormat<MODEL_TYPE>;
 using ExtraFormat = KVCacheFormat<EXTRA_MODEL_TYPE>;
 static constexpr int D_QK = Format::D_QK;
-static constexpr int SCALE_SLOTS = std::max(8, std::max(Format::NUM_SCALES_EACH_TOKEN, ExtraFormat::NUM_SCALES_EACH_TOKEN));
 static constexpr int CTAS_PER_SM = etap_decode_ctas_per_sm(H);
-static constexpr int NUM_MATH_WARPGROUPS = 2 / CTAS_PER_SM;
+// A single math group avoids spilling the 32-head FP32 partials on V3.2.
+static constexpr int NUM_MATH_WARPGROUPS = Format::IS_V32 && SPLIT ? 1 : 2 / CTAS_PER_SM;
 using Math = Etap<D_QK, H, NUM_MATH_WARPGROUPS, SPLIT>;
 static constexpr int NUM_THREADS = Math::NUM_THREADS;
 static constexpr int B_TOPK = Math::B_TOPK;
 
-struct SharedMemoryPlan : Math::SharedMemoryPlan {
+struct SharedMemoryPlanWithScales : Math::SharedMemoryPlan {
+    static constexpr int SCALE_SLOTS = std::max(Format::NUM_SCALES_EACH_TOKEN, ExtraFormat::NUM_SCALES_EACH_TOKEN);
     __nv_bfloat16 scales[NUM_MATH_WARPGROUPS][B_TOPK][SCALE_SLOTS];
 };
+using SharedMemoryPlan = std::conditional_t<Format::IS_V32, typename Math::SharedMemoryPlan, SharedMemoryPlanWithScales>;
 
 static __device__ __forceinline__ int key_length(const SparseAttnDecodeParams &params, int query, bool extra) {
     const int width = extra ? params.extra_topk : params.topk;
@@ -98,10 +104,9 @@ static __device__ __forceinline__ void load_kv_block(
     // unquantized RoPE tile has its own register buffer.
     static_assert(F::QUANT_TILE_SIZE % 8 == 0 && QUANT_DIMS % 64 == 0);
     static_assert(QUANT_DIMS <= 2 * Math::HALF_KTILES * 64 && F::D_BF16 <= 64);
-    const bool pages_aligned = (reinterpret_cast<uintptr_t>(cache) & 15) == 0 && page_stride % 16 == 0;
+    const bool pages_aligned = F::IS_V32 ? ALIGNED_V32 : etap_pages_aligned(cache, page_stride);
     auto load = [pages_aligned]<typename T>(T& value, const uint8_t* src) {
-        // Checking V3.2 per load avoids keeping a page predicate live across its ninth tile.
-        if (F::IS_V32 ? reinterpret_cast<uintptr_t>(src) % alignof(T) == 0 : pages_aligned)
+        if (pages_aligned)
             value = __ldg(reinterpret_cast<const T*>(src));
         else
             memcpy(&value, src, sizeof(T));
@@ -156,31 +161,34 @@ static __device__ __forceinline__ void load_kv_block(
     // With one CTA per SM, keep the whole block in flight.
     if constexpr (NUM_MATH_WARPGROUPS == 2) load_half(1);
 
-    // Scales are producer-private and each scale group stays within one warp.
-    __syncwarp();
-    // Scale groups are 128 / 64 / 32 / 16 elements for V3.2 / V4 / V4.1 FP8 / FP4.
+    // V3.2 has four FP32 scales per row. Lanes 0..3 of each eight-lane group
+    // hold one scale each and broadcast it for the two corresponding K tiles.
+    float v32_scales[KV_ROWS]{};
+    if constexpr (!F::IS_V32) __syncwarp();
     CUTE_UNROLL
     for (int local_row = 0; local_row < KV_ROWS; ++local_row) {
-        CUTE_UNROLL
-        for (int scale_idx = idx_in_group; scale_idx < QUANT_DIMS / F::QUANT_TILE_SIZE; scale_idx += KV_GROUP_SIZE) {
-            __nv_bfloat16 scale = __float2bfloat16(0.f);
-            if (is_token_valid[local_row]) {
-                if constexpr (F::IS_V32) {
-                    float value;
-                    const auto* src = scales[local_row] + scale_idx*sizeof(float);
-                    load(value, src);
-                    scale = __float2bfloat16(value);
-                } else if constexpr (F::IS_FP4) {
-                    __nv_fp8_e4m3 value;
-                    value.__x = scales[local_row][scale_idx];
-                    scale = __float2bfloat16(float(value));
-                } else {
-                    const uint16_t value = scales[local_row][scale_idx];
-                    // Preserve ue8m0's subnormal minimum and NaN code without FP32 FTZ.
-                    scale = __ushort_as_bfloat16(value == 0 ? 0x0040 : (value == 255 ? 0x7fc0 : value << 7));
+        if constexpr (F::IS_V32) {
+            static_assert(F::NUM_SCALES_EACH_TOKEN <= KV_GROUP_SIZE);
+            if (is_token_valid[local_row] && idx_in_group < F::NUM_SCALES_EACH_TOKEN)
+                load(v32_scales[local_row], scales[local_row] + idx_in_group*sizeof(float));
+        } else {
+            // V4 and V4.1 share scales in producer-private shared memory.
+            CUTE_UNROLL
+            for (int scale_idx = idx_in_group; scale_idx < QUANT_DIMS / F::QUANT_TILE_SIZE; scale_idx += KV_GROUP_SIZE) {
+                __nv_bfloat16 scale = __float2bfloat16(0.f);
+                if (is_token_valid[local_row]) {
+                    if constexpr (F::IS_FP4) {
+                        __nv_fp8_e4m3 value;
+                        value.__x = scales[local_row][scale_idx];
+                        scale = __float2bfloat16(float(value));
+                    } else {
+                        const uint16_t value = scales[local_row][scale_idx];
+                        // Preserve ue8m0's subnormal minimum and NaN code without FP32 FTZ.
+                        scale = __ushort_as_bfloat16(value == 0 ? 0x0040 : (value == 255 ? 0x7fc0 : value << 7));
+                    }
                 }
+                plan.scales[buf][local_row*KV_NUM_GROUPS + group_idx][scale_idx] = scale;
             }
-            plan.scales[buf][local_row*KV_NUM_GROUPS + group_idx][scale_idx] = scale;
         }
     }
 
@@ -188,21 +196,27 @@ static __device__ __forceinline__ void load_kv_block(
     for (int half = 0; half < 2; ++half) {
         if (NUM_MATH_WARPGROUPS == 1 && half == 1) load_half(1);
         plan.bar_k_free[buf][half].wait(phase);
-        __syncwarp();
+        if constexpr (!F::IS_V32) __syncwarp();
         CUTE_UNROLL
         for (int tile_idx = Math::k_half_begin(half); tile_idx < Math::k_half_end(half); ++tile_idx) {
             CUTE_UNROLL
             for (int local_row = 0; local_row < KV_ROWS; ++local_row) {
                 auto* dst = my_sKV_base + tile_idx*B_TOPK*64 + local_row*KV_NUM_GROUPS*64;
                 if (tile_idx*64 < QUANT_DIMS) {
-                    const int row = local_row*KV_NUM_GROUPS + group_idx;
-                    const auto scale = __bfloat162bfloat162(plan.scales[buf][row][(tile_idx*64 + idx_in_group*8) / F::QUANT_TILE_SIZE]);
                     const auto& word = raw[half][tile_idx - Math::k_half_begin(half)][local_row];
                     bf16x8 value;
-                    if constexpr (F::IS_FP4)
-                        value = cvt_fp4x8_bf16x8(word, scale);
-                    else
+                    if constexpr (F::IS_V32) {
+                        const float scale = __shfl_sync(0xffffffff, v32_scales[local_row], tile_idx*64 / F::QUANT_TILE_SIZE, KV_GROUP_SIZE);
                         value = cvt_fp8x8_bf16x8(*reinterpret_cast<const fp8x8*>(&word), scale);
+                    } else {
+                        const int row = local_row*KV_NUM_GROUPS + group_idx;
+                        const int group = (tile_idx*64 + idx_in_group*8) / F::QUANT_TILE_SIZE;
+                        const auto scale = __bfloat162bfloat162(plan.scales[buf][row][group]);
+                        if constexpr (F::IS_FP4)
+                            value = cvt_fp4x8_bf16x8(word, scale);
+                        else
+                            value = cvt_fp8x8_bf16x8(*reinterpret_cast<const fp8x8*>(&word), scale);
+                    }
                     *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(&value);
                 } else {
                     *reinterpret_cast<uint4*>(dst) = rope[local_row];
@@ -332,9 +346,9 @@ sparse_attn_decode_etap_kernel(__grid_constant__ const SparseAttnDecodeParams pa
     Kernel::devfunc(params, num_splits);
 }
 
-template<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE, int H, bool SPLIT>
+template<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE, int H, bool SPLIT, bool ALIGNED_V32>
 void launch_etap_decode(const SparseAttnDecodeParams& params, int num_splits) {
-    using Kernel = EtapDecodeKernel<MODEL_TYPE, EXTRA_MODEL_TYPE, H, SPLIT>;
+    using Kernel = EtapDecodeKernel<MODEL_TYPE, EXTRA_MODEL_TYPE, H, SPLIT, ALIGNED_V32>;
     auto kernel = &sparse_attn_decode_etap_kernel<Kernel>;
     constexpr size_t smem_size = sizeof(typename Kernel::SharedMemoryPlan);
     KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
@@ -344,16 +358,16 @@ void launch_etap_decode(const SparseAttnDecodeParams& params, int num_splits) {
 }
 
 void run_etap_decode(const SparseAttnDecodeParams& params, int num_splits) {
-    auto launch = [&]<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE, int H>() {
-        if (num_splits > 1) launch_etap_decode<MODEL_TYPE, EXTRA_MODEL_TYPE, H, true>(params, num_splits);
-        else launch_etap_decode<MODEL_TYPE, EXTRA_MODEL_TYPE, H, false>(params, 1);
+    auto launch = [&]<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE, int H, bool ALIGNED_V32>() {
+        if (num_splits > 1) launch_etap_decode<MODEL_TYPE, EXTRA_MODEL_TYPE, H, true, ALIGNED_V32>(params, num_splits);
+        else launch_etap_decode<MODEL_TYPE, EXTRA_MODEL_TYPE, H, false, ALIGNED_V32>(params, 1);
     };
-    auto dispatch_heads = [&]<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE = MODEL_TYPE>() {
-        if (params.h_q == 8) launch.template operator()<MODEL_TYPE, EXTRA_MODEL_TYPE, 8>();
-        else if (params.h_q == 16) launch.template operator()<MODEL_TYPE, EXTRA_MODEL_TYPE, 16>();
+    auto dispatch_heads = [&]<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE = MODEL_TYPE, bool ALIGNED_V32 = false>() {
+        if (params.h_q == 8) launch.template operator()<MODEL_TYPE, EXTRA_MODEL_TYPE, 8, ALIGNED_V32>();
+        else if (params.h_q == 16) launch.template operator()<MODEL_TYPE, EXTRA_MODEL_TYPE, 16, ALIGNED_V32>();
         else {
             KU_ASSERT(params.h_q == 32);
-            launch.template operator()<MODEL_TYPE, EXTRA_MODEL_TYPE, 32>();
+            launch.template operator()<MODEL_TYPE, EXTRA_MODEL_TYPE, 32, ALIGNED_V32>();
         }
     };
     if (params.model_type == ModelType::V4) dispatch_heads.template operator()<ModelType::V4>();
@@ -367,7 +381,12 @@ void run_etap_decode(const SparseAttnDecodeParams& params, int num_splits) {
     }
     else {
         KU_ASSERT(params.model_type == ModelType::V32);
-        dispatch_heads.template operator()<ModelType::V32>();
+        // Specialize V3.2 so the nine K tiles share a branch-free vector load path.
+        if (etap_pages_aligned(params.kv, params.stride_kv_block) &&
+            etap_pages_aligned(params.extra_kv, params.stride_extra_kv_block))
+            dispatch_heads.template operator()<ModelType::V32, ModelType::V32, true>();
+        else
+            dispatch_heads.template operator()<ModelType::V32>();
     }
 }
 
