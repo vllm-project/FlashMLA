@@ -14,6 +14,7 @@ __global__ void __launch_bounds__(256)
                                int64_t kv_row_stride, int s_kv,
                                const int* __restrict__ rows, int num_rows,
                                bf16* __restrict__ out, int64_t out_row_stride) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200)
   const int row = blockIdx.x * 4 + threadIdx.x / 64;
   const int col = threadIdx.x % 64 * 8;  // First of this thread's 8 values
   if (row >= num_rows) return;
@@ -32,6 +33,7 @@ __global__ void __launch_bounds__(256)
     }
   }
   *(int4*)(out + row * out_row_stride + col) = *(const int4*)result;
+#endif
 }
 
 void run_gather_mqa_fp8_rows(const uint8_t* kv, int64_t kv_row_stride, int s_kv,
