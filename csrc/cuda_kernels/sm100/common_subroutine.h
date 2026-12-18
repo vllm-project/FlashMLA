@@ -43,6 +43,39 @@ char load_indices_and_generate_mask(
     return is_ks_valid_mask;
 }
 
+/*
+Same as load_indices_and_generate_mask, but only positions in
+[valid_begin, valid_end) are valid (the slice of a top-k split)
+*/
+CUTE_DEVICE
+char load_indices_and_generate_mask_in_range(
+    int lane_idx,
+    int* gIndices,
+    int s_kv,
+    int abs_pos_start,
+    int valid_begin,
+    int valid_end
+) {
+    int indices[8];
+    KU_LDG_256(
+        gIndices + lane_idx*8,
+        indices,
+        ".nc",
+        "evict_first",
+        "evict_normal",
+        "256B"
+    );
+    char is_ks_valid_mask = 0;
+    CUTE_UNROLL
+    for (int i = 0; i < 8; ++i) {
+        int abs_pos = abs_pos_start + lane_idx*8 + i;
+        bool is_valid = indices[i] >= 0 && indices[i] < s_kv &&
+                        abs_pos >= valid_begin && abs_pos < valid_end;
+        is_ks_valid_mask |= (char)is_valid << i;
+    }
+    return is_ks_valid_mask;
+}
+
 
 /*
 Get P from Tensor Memory, reduce P within shared memory, perform masking, and store back if necessary

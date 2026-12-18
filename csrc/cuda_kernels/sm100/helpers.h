@@ -116,6 +116,13 @@ ku::nvbf16x2 fp8x2_to_bf16x2_with_scale(ku::nve4m3x2 data, __nv_fp8_e8m0 scale_e
 #endif
 }
 
+// 2x fp8_e4m3 -> 2x bf16, multiplied by a pre-converted bf16 scale
+CUTE_DEVICE
+ku::nvbf16x2 fp8x2_to_bf16x2_with_scale(ku::nve4m3x2 data, ku::nvbf16 scale) {
+    const ku::nvbf16x2 scale2 = {scale, scale};
+    return __hmul2(fp8x2_to_bf16x2(data), scale2);
+}
+
 // 8x fp4_e2m1 (packed in 32 bits, 2 per byte) -> 4x bf16x2
 // Written as one asm block so that ptxas selects the source byte with the .B0-.B3 operand selector of F2FP instead of emitting PRMTs
 CUTE_DEVICE
