@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <array>
+#include <utility>
+
 #include "common.h"
 
 #include "params.h"
@@ -10,6 +14,7 @@
 
 // Kernels for the KV cache formats and the architecture that upstream dropped in 2026.09.30
 #include "cuda_kernels/legacy/sm90/decode/sparse/splitkv_mla.h"
+#include "cuda_kernels/legacy/sm90/decode/sparse/etap.h"
 #include "cuda_kernels/legacy/sm100/decode/sparse/head64/kernel.h"
 #include "cuda_kernels/legacy/sm100/decode/sparse/nvfp4_head64/kernel.h"
 #include "cuda_kernels/legacy/sm100/prefill/sparse/fwd_for_small_topk/head128/phase1.h"
@@ -483,11 +488,6 @@ sparse_attn_decode_interface(
     STD_TORCH_CHECK(model_type != ModelType::V41_FP4, "The fp4 KV cache is only supported as extra_kv");
     STD_TORCH_CHECK(is_valid_kv_format_pair(model_type, extra_model_type), "invalid kv format pair, ", get_dynamic_enum_name(model_type), " and ", get_dynamic_enum_name(extra_model_type));
 
-    // Split-KV only pays off when a request has enough work, but the SM90 kernels and the
-    // preserved NVFP4 kernel have no unsplit path and always consume the split metadata.
-    bool must_split_kv = arch.is_sm90a() || model_type == ModelType::V32_NVFP4_FP8ROPE;
-    bool enable_split_kv = must_split_kv || (!enable_batch_invariant && !(topk + extra_topk <= 640));
-
     KU_CHECK_SHAPE(kv, num_blocks, page_block_size, h_kv, kv_cache_bytes_per_token(model_type));
     KU_CHECK_SHAPE(extra_kv, extra_num_blocks, extra_page_block_size, h_kv, kv_cache_bytes_per_token(extra_model_type));
     STD_TORCH_CHECK(kv.stride(1) == kv_cache_bytes_per_token(model_type), "The whole block must be contiguous when is_fp8_cache is True for kv cache");
@@ -513,6 +513,94 @@ sparse_attn_decode_interface(
         out = torch::stable::new_empty(q, {b, s_q, h_q, d_v});
     }
     Tensor lse = torch::stable::new_empty(q, {b, s_q, h_q}, ScalarType::Float);
+
+    SparseAttnDecodeParams params = {
+        b, s_q, h_q, h_kv, d_qk, d_v,
+        sm_scale, sm_scale * LOG_2_E,
+        num_blocks, page_block_size, topk,
+        model_type, extra_model_type,
+
+        (bf16*)q.data_ptr(),
+        (bf16*)kv.data_ptr(),
+        (int*)indices.data_ptr(),
+        ku::get_optional_tensor_ptr<int>(topk_length),
+        ku::get_optional_tensor_ptr<float>(attn_sink),
+        (float*)lse.data_ptr(),
+        (bf16*)out.data_ptr(),
+
+        extra_num_blocks, extra_page_block_size, extra_topk,
+        ku::get_optional_tensor_ptr<bf16>(extra_kv),
+        ku::get_optional_tensor_ptr<int>(extra_indices),
+        ku::get_optional_tensor_ptr<int>(extra_topk_length),
+
+        int64_stride_to_int(q.stride(0)), int64_stride_to_int(q.stride(1)), int64_stride_to_int(q.stride(2)),
+        int64_stride_to_int(kv.stride(0)), int64_stride_to_int(kv.stride(1)),
+        int64_stride_to_int(indices.stride(0)), int64_stride_to_int(indices.stride(1)),
+        int64_stride_to_int(lse.stride(0)), int64_stride_to_int(lse.stride(1)),
+        int64_stride_to_int(out.stride(0)), int64_stride_to_int(out.stride(1)), int64_stride_to_int(out.stride(2)),
+
+        have_extra_kcache ? int64_stride_to_int(extra_kv->stride(0)) : 0,
+        have_extra_kcache ? int64_stride_to_int(extra_kv->stride(1)) : 0,
+        have_extra_kcache ? int64_stride_to_int(extra_indices->stride(0)) : 0,
+        have_extra_kcache ? int64_stride_to_int(extra_indices->stride(1)) : 0,
+
+        arch.num_sms,
+        get_current_cuda_stream(q),
+
+        false,  // enable_split_kv is set by the scheduler below.
+    };
+
+    Tensor o_accum, lse_accum;
+    auto allocate_split_buffers = [&](int total_num_splits) {
+        lse_accum = torch::stable::new_empty(q, {total_num_splits, s_q, h_q}, ScalarType::Float);
+        o_accum = torch::stable::new_empty(q, {total_num_splits, s_q, h_q, d_v}, ScalarType::Float);
+        KU_CHECK_CONTIGUOUS(lse_accum);
+        KU_CHECK_CONTIGUOUS(o_accum);
+        params.lse_accum = lse_accum.mutable_data_ptr<float>();
+        params.o_accum = o_accum.mutable_data_ptr<float>();
+        params.stride_lse_accum_split = int64_stride_to_int(lse_accum.stride(0));
+        params.stride_lse_accum_s_q = int64_stride_to_int(lse_accum.stride(1));
+        params.stride_o_accum_split = int64_stride_to_int(o_accum.stride(0));
+        params.stride_o_accum_s_q = int64_stride_to_int(o_accum.stride(1));
+        params.stride_o_accum_h_q = int64_stride_to_int(o_accum.stride(2));
+    };
+
+    if (arch.is_sm90a() && is_sm90_small_heads_h_q(h_q)) {
+        using namespace legacy::sm90::decode::sparse;
+        STD_TORCH_CHECK(model_type == ModelType::V4 || model_type == ModelType::V32 || model_type == ModelType::V41,
+                        "SM90 small-head sparse decode requires V3.2, V4 or V4.1 FP8 KV cache");
+
+        if (out_.has_value() && !out.is_contiguous()) {
+            // Accept padded, sliced and permuted rows when each dimension
+            // advances past the full span of the faster-varying dimensions.
+            std::array<std::pair<int64_t, int64_t>, 3> axes{{
+                {out.stride(0), b}, {out.stride(1), s_q}, {out.stride(2), h_q}
+            }};
+            std::sort(axes.begin(), axes.end());
+            int64_t span = d_v;
+            for (auto [stride, size] : axes) {
+                if (size <= 1) continue;
+                STD_TORCH_CHECK(stride >= span, "out must not have overlapping rows");
+                span += (size - 1) * stride;
+            }
+        }
+
+        // ETAP assigns a fixed number of splits per request and writes its own offsets.
+        const bool force_unsplit = enable_batch_invariant || !etap_decode_combine_output_is_aligned(params);
+        const int splits = etap_decode_num_splits(params, force_unsplit);
+        params.enable_split_kv = splits > 1;
+        Tensor split_offsets;
+        if (params.enable_split_kv) {
+            allocate_split_buffers(b * splits);
+            split_offsets = torch::stable::new_empty(q, {b + 1}, ScalarType::Int);
+            params.num_splits_ptr = split_offsets.mutable_data_ptr<int>();
+            params.num_sm_parts = splits;
+        }
+        run_etap_decode(params, splits);
+        if (params.enable_split_kv) smxx::decode::run_flash_mla_combine_kernel(params);
+        return {out, torch::stable::transpose(lse, 1, 2), std::nullopt, std::nullopt};
+    }
+
     std::vector<DecodeFeatures> features;
     if (h_q == 64) {
         features.push_back(DecodeFeatures::HEAD_64);
@@ -593,44 +681,11 @@ sparse_attn_decode_interface(
 
     DecodeImplMeta impl_meta = impl->get_meta(h_q, s_q);
 
-    SparseAttnDecodeParams params = {
-        b, s_q, h_q, h_kv, d_qk, d_v,
-        sm_scale, sm_scale * LOG_2_E,
-        num_blocks, page_block_size, topk,
-        model_type, extra_model_type,
-
-        (bf16*)q.data_ptr(),
-        (bf16*)kv.data_ptr(),
-        (int*)indices.data_ptr(),
-        ku::get_optional_tensor_ptr<int>(topk_length),
-        ku::get_optional_tensor_ptr<float>(attn_sink),
-        (float*)lse.data_ptr(),
-        (bf16*)out.data_ptr(),
-
-        extra_num_blocks, extra_page_block_size, extra_topk,
-        ku::get_optional_tensor_ptr<bf16>(extra_kv),
-        ku::get_optional_tensor_ptr<int>(extra_indices),
-        ku::get_optional_tensor_ptr<int>(extra_topk_length),
-
-        int64_stride_to_int(q.stride(0)), int64_stride_to_int(q.stride(1)), int64_stride_to_int(q.stride(2)),
-        int64_stride_to_int(kv.stride(0)), int64_stride_to_int(kv.stride(1)),
-        int64_stride_to_int(indices.stride(0)), int64_stride_to_int(indices.stride(1)),
-        int64_stride_to_int(lse.stride(0)), int64_stride_to_int(lse.stride(1)),
-        int64_stride_to_int(out.stride(0)), int64_stride_to_int(out.stride(1)), int64_stride_to_int(out.stride(2)),
-
-        have_extra_kcache ? int64_stride_to_int(extra_kv->stride(0)) : 0,
-        have_extra_kcache ? int64_stride_to_int(extra_kv->stride(1)) : 0,
-        have_extra_kcache ? int64_stride_to_int(extra_indices->stride(0)) : 0,
-        have_extra_kcache ? int64_stride_to_int(extra_indices->stride(1)) : 0,
-
-        arch.num_sms,
-        get_current_cuda_stream(q),
-
-        enable_split_kv,
-    };
-
-    Tensor o_accum, lse_accum;
-    if (enable_split_kv) {
+    // The SM90 64/128-head kernels and the preserved NVFP4 kernel always need
+    // split metadata. Other kernels split only when a request has enough work.
+    const bool must_split_kv = arch.is_sm90a() || model_type == ModelType::V32_NVFP4_FP8ROPE;
+    params.enable_split_kv = must_split_kv || (!enable_batch_invariant && topk + extra_topk > 640);
+    if (params.enable_split_kv) {
         // Get MLA metadata if necessary
         if (!tile_scheduler_metadata.has_value()) {
             tile_scheduler_metadata = torch::stable::new_empty(q, {impl_meta.num_sm_parts, sizeof(DecodingSchedMeta)/4}, ScalarType::Int);
@@ -667,22 +722,11 @@ sparse_attn_decode_interface(
         params.num_splits_ptr = num_splits->mutable_data_ptr<int>();
         params.num_sm_parts = impl_meta.num_sm_parts;
         // Allocate intermediate buffers for split-KV
-        const int total_num_splits = b + params.num_sm_parts;
-        lse_accum = torch::stable::new_empty(q, {total_num_splits, s_q, h_q}, ScalarType::Float);
-        o_accum = torch::stable::new_empty(q, {total_num_splits, s_q, h_q, d_v}, ScalarType::Float);
-        KU_CHECK_CONTIGUOUS(lse_accum);
-        KU_CHECK_CONTIGUOUS(o_accum);
-        params.lse_accum = lse_accum.mutable_data_ptr<float>();
-        params.o_accum = o_accum.mutable_data_ptr<float>();
-        params.stride_lse_accum_split = int64_stride_to_int(lse_accum.stride(0));
-        params.stride_lse_accum_s_q = int64_stride_to_int(lse_accum.stride(1));
-        params.stride_o_accum_split = int64_stride_to_int(o_accum.stride(0));
-        params.stride_o_accum_s_q = int64_stride_to_int(o_accum.stride(1));
-        params.stride_o_accum_h_q = int64_stride_to_int(o_accum.stride(2));
+        allocate_split_buffers(b + params.num_sm_parts);
     }
 
     impl->run(params, features);
-    if (enable_split_kv) {
+    if (params.enable_split_kv) {
         smxx::decode::run_flash_mla_combine_kernel(params);
     }
 

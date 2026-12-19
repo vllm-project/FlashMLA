@@ -299,7 +299,7 @@ Support matrix:
 
 [1]: Here "MLA Mode" refers to the mode used for MLA calculation. MQA stands for Multi-Query Attention mode (i.e. `head_dim_k` = 576 (for DeepSeek V3/V3.1/V3.2) or 512 (for DeepSeek V4/V4.1) with `head_dim_v` = 512), while MHA stands for Multi-Head Attention mode (i.e. `head_dim_k` = 192 / 128 with `head_dim_v` = 128). For a detailed explanation of these modes, please refer to the appendix of [DeepSeek V3.2's Paper](https://github.com/deepseek-ai/DeepSeek-V3.2-Exp).
 
-[2] Sparse Decoding for DeepSeek V4.1 is only available on SM100
+[2] SM90 sparse decode supports 8, 16 and 32 query heads for V3.2, V4 and V4.1, including the optional V4.1 FP4 extra cache. It also supports 64 and 128 heads for V3.2 and V4. SM100 sparse decode supports 64 and 128 heads.
 
 ## Installation
 
@@ -333,7 +333,7 @@ for i in range(num_layers):
     o_i, lse_i = flash_mla_with_kvcache(
         q_i, kvcache_i, block_table, cache_seqlens, dv,
         tile_scheduler_metadata, num_splits,
-        is_causal, is_fp8_kvcache, indices,
+        causal=is_causal, is_fp8_kvcache=is_fp8_kvcache, indices=indices,
     )
     ...
 ```
@@ -344,6 +344,8 @@ Where
 - `h_kv` is the number of key-value heads.
 - `h_q` is the number of query heads.
 
+On SM90, sparse decode with 8, 16 or 32 query heads uses transposed attention (ETAP) without padding to 64 heads. Q and output buffers may be slices of padded allocations with a contiguous last dimension. Output rows must be disjoint. Set `enable_batch_invariant=True` to disable SplitKV. With fixed tensor shapes, `topk_length` and `extra_topk_length` may change between CUDA graph replays.
+
 **FP8 KV Cache:**
 If `is_fp8_kvcache` is set to `True`, the kernel reads the KV cache in the "FP8 with scale" format (described below). It dequantizes the cache to bfloat16 and performs attention computation in bfloat16. The output is also in bfloat16. In this repository, `is_fp8_kvcache=True` is only supported together with `indices` (i.e. sparse attention); the dense decoding kernel reads bf16 / fp16 KV caches. 
 
@@ -352,7 +354,7 @@ In the "FP8 with scale" format for DeepSeek V3.2 (`head_dim` = 576, sparse atten
 -   **Next 16 bytes:** Scale factors, containing 4 `float32` values. The first `float32` is the scale for the first 128 `float8_e4m3` values, the second for the next 128, and so on.
 -   **Last 128 bytes:** The "RoPE" part, containing 64 `bfloat16` values. This part is not quantized for accuracy.
 
-For DeepSeek V4 / V4.1 (`head_dim` = 512), the format is detected from the last dimension of `k_cache` (i.e. the bytes per token): 584 (V4), 528 (V4.1) or 288 (V4.1 fp4). In all three, a page block stores `page_block_size` data rows first and `page_block_size` scale rows afterwards:
+For DeepSeek V4 / V4.1 (`head_dim` = 512), the last dimension of each cache gives its bytes per token. V4 stores all data rows in a page before all scale rows. Both V4.1 formats store each token's scales immediately after its data.
 -   **V4**: 584 Bytes per token. The data row is 448 Bytes of quantized NoPE (`float8_e4m3`) followed by 128 Bytes, i.e. the 64 `bfloat16` RoPE values (not quantized). The scale row is 8 Bytes, of which the first 7 are `float8_e8m0` scales and the 8th byte is padding; each scale covers 64 consecutive `float8_e4m3` values of the NoPE part.
 -   **V4.1**: 528 Bytes per token. The data row is 512 Bytes of `float8_e4m3`, i.e. the 64 RoPE dimensions are quantized as well and there is no `bfloat16` part. The scale row is 16 Bytes of `float8_e8m0`, each scale covering 32 consecutive `float8_e4m3` values.
 -   **V4.1 fp4**: 288 Bytes per token. The data row is 256 Bytes containing 512 `e2m1` values, 2 values per byte (the even-indexed one in the low nibble). The scale row is 32 Bytes of `float8_e4m3`, each scale covering 16 consecutive `e2m1` values. This format is only valid for `extra_k_cache`, and only when `k_cache` is in the V4.1 format; otherwise `extra_k_cache` must have the same format as `k_cache`. In pratice we expect the sliding window (SWA) kv cache to be in FP8 and the compress attention (CA) kv cache to be in FP4.

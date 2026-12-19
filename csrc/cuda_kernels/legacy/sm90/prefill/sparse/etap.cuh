@@ -3,125 +3,20 @@
 #include "config.h"
 
 #include "cuda_kernels/legacy/utils.h"
-#include "../../helpers.h"
+#include "../../etap_common.cuh"
 
 namespace legacy::sm90::prefill::sparse_fwd {
 
 using namespace cute;
 
-// ETAP (transposed attention) for h_q = 8 / 16 / 32 and D_QK = 512 / 576. Keys
-// sit on the WGMMA M dim and heads on the N dim, so small head counts need no
-// padding:
-//   S^T [64 keys x H] = K Q^T,    O^T [512 x H] = V^T P^T
-// V is the first 512 dims of every KV row, so for D_QK = 576 the trailing RoPE
-// tile only enters the QK GEMM.
-// A persistent CTA walks over queries. WG2 gathers Q and the 64-key KV blocks;
-// block b of a query goes to buffer b%2, which belongs to math warpgroup b%2.
-// Each math warpgroup runs its own online softmax over its blocks into a full
-// O^T, so the two warpgroups do not wait for each other inside the loop; their
-// partial results are merged in the epilogue. Softmax statistics are per head,
-// i.e. per column of S^T: the column max is reduced across the 4 warps of a
-// warpgroup for every block, while the column sums are kept per thread and
-// reduced only in the epilogue.
-template<int D_QK_, int H, bool HAVE_TOPK_LENGTH>
+// WG2 gathers BF16 KV. The two math warpgroups consume alternating blocks.
+template<int D_QK, int H, bool HAVE_TOPK_LENGTH>
 struct EtapKernel {
 
-static_assert(H == 8 || H == 16 || H == 32);
-static_assert(D_QK_ == 512 || D_QK_ == 576);
-static constexpr int D_QK = D_QK_;
-static constexpr int D_V = 512;
-static constexpr int NUM_KTILES = D_QK/64;         // 64-element tiles along d_qk (8 or 9)
-static constexpr int HALF_KTILES = NUM_KTILES/2;   // Tiles in the first half of a KV buffer; the
-                                                   // second half also holds the trailing RoPE tile.
-static constexpr int B_TOPK = 64;
-static constexpr int NUM_THREADS = 128*3;
-static constexpr float MAX_INIT_VAL = -1e30;
-static constexpr int NUM_COLS = H/4;      // Head columns held by each thread of a 64xH accumulator
-static constexpr int O_LD = D_V + 8;      // Padded row stride of the output staging tile
-
-template<int NUM_TILES>
-using SmemLayoutKTiles = decltype(coalesce(tile_to_shape(
-    GMMA::Layout_SW128_Atom<bf16, GMMA::Major::K>{},
-    Shape<Int<B_TOPK>, Int<64*NUM_TILES>>{},
-    Step<_1, _2>{}
-), Shape<_1, _1>{}));
-
-using SmemLayoutQ = decltype(coalesce(tile_to_shape(
-    GMMA::Layout_K_SW128_Atom<bf16>{},
-    Shape<Int<H>, Int<D_QK>>{},
-    Step<_1, _2>{}
-), Shape<_1, _1>{}));
-using SmemLayoutK = SmemLayoutKTiles<D_QK/64>;
-// V^T over half of the value dims, i.e. an MN-major view of 4 K tiles
-using SmemLayoutHalfVt = decltype(composition(
-    SmemLayoutKTiles<D_V/64/2>{},
-    Layout<Shape<Int<D_V/2>, Int<B_TOPK>>, Stride<Int<B_TOPK>, _1>>{}
-));
-// P^T is the K-major B operand of the PV GEMM: [head][key]
-using SmemLayoutP = decltype(coalesce(tile_to_shape(
-    GMMA::Layout_K_SW128_Atom<bf16>{},
-    Shape<Int<H>, Int<B_TOPK>>{}
-), Shape<_1, _1>{}));
-using SmemLayoutPTransposed = decltype(composition(
-    SmemLayoutP{},
-    Layout<Shape<Int<B_TOPK>, Int<H>>, Stride<Int<H>, _1>>{}
-));
-// O [head][dim] with a padded row stride, viewed as (dim, head)
-using SmemLayoutOTransposed = Layout<Shape<Int<D_V/2>, Int<H>>, Stride<_1, Int<O_LD>>>;
-
-// fp32 elements of half of a warpgroup's O^T accumulator
-static constexpr int HALF_O = D_V/2*H/128;
-
-struct SharedMemoryPlan {
-    array_aligned<bf16, cosize_v<SmemLayoutQ>, 1024> q;
-    array_aligned<bf16, cosize_v<SmemLayoutK>, 1024> k[2];
-    array_aligned<bf16, cosize_v<SmemLayoutP>, 1024> p[2];
-    union {
-        float exchange[HALF_O*128];     // Half of a partial O^T, indexed [elem][thread]
-        bf16 o[H*O_LD];
-    } epilogue;
-    float col_max[2][4][H];             // Per-warp column max of the current block, [WG][warp][head]
-    float col_sum[2][4][H], final_max[2][H];
-    bool is_kv_valid[2][B_TOPK];
-    // [buffer][half]: half 0 / 1 holds value dims [0, 256) / [256, 512)
-    transac_bar_t bar_q_ready, bar_q_free, bar_k_ready[2][2], bar_k_free[2][2], bar_is_kv_valid_ready[2];
-};
-static_assert(sizeof(SharedMemoryPlan::k[0]) == B_TOPK*D_QK*sizeof(bf16));    // The producer addresses k[1] from k[0]
-
-// Tiles of the first ([0, HALF_KTILES)) and second ([HALF_KTILES, NUM_KTILES)) half of a
-// KV buffer. The math warpgroup releases each half after the matching half of the PV,
-// so the producer can refill it while the other half is still in use.
-static constexpr int k_half_begin(int half) { return half ? HALF_KTILES : 0; }
-static constexpr int k_half_end(int half) { return half ? NUM_KTILES : HALF_KTILES; }
-
-using TiledMMA_QK = decltype(make_tiled_mma(
-    SM90::GMMA::ss_op_selector<bf16, bf16, float, Shape<_64, Int<H>, _16>, GMMA::Major::K, GMMA::Major::K>(),
-    Layout<Shape<_1, _1, _1>>{}
-));
-
-using TiledMMA_PV = decltype(make_tiled_mma(
-    SM90::GMMA::ss_op_selector<bf16, bf16, float, Shape<_64, Int<H>, _16>, GMMA::Major::MN, GMMA::Major::K>(),
-    Layout<Shape<_1, _1, _1>>{}
-));
-
-// Transposing stmatrix for a 64xH accumulator; a warp holds 16 x H of it.
-using STSM_T = std::conditional_t<H == 8, SM90_U16x4_STSM_T, SM90_U16x8_STSM_T>;
-
-enum NamedBarriers : uint32_t {
-    wg0_sync = 0,
-    wg1_sync = 1,
-    epilogue_sync = 2
-};
-
-// Head column of the s-th column slot of this thread in a 64xH accumulator
-static __device__ __forceinline__ int get_col(int s, int idx_in_warpgroup) {
-    return 8*(s/2) + (idx_in_warpgroup%4)*2 + (s&1);
-}
-
-// Column slot of the i-th element of this thread in an mxH accumulator
-static __device__ __forceinline__ constexpr int get_col_slot(int i) {
-    return (i % (H/2))/4*2 + (i&1);
-}
+using Math = Etap<D_QK, H, 2>;
+using SharedMemoryPlan = typename Math::SharedMemoryPlan;
+static constexpr int NUM_THREADS = Math::NUM_THREADS;
+static constexpr int B_TOPK = Math::B_TOPK;
 
 static __device__ __forceinline__ int get_topk_length(const SparseAttnFwdParams &params, int s_q_idx) {
     int topk_length = params.topk;
@@ -129,272 +24,27 @@ static __device__ __forceinline__ int get_topk_length(const SparseAttnFwdParams 
     return topk_length;
 }
 
-// Issued by the producer warpgroup; arrives on `bar` once Q is in shared memory
-static __device__ __forceinline__ void load_q(const SparseAttnFwdParams &params, bf16* sq, int s_q_idx, int tid, transac_bar_t &bar) {
-    Tensor sQ = make_tensor(make_smem_ptr(sq), SmemLayoutQ{});
-    const bf16* q = params.q + (int64_t)s_q_idx*params.stride_q_s_q;
-    if (params.stride_q_s_q % 8 == 0 && params.stride_q_h_q % 8 == 0 && (reinterpret_cast<uintptr_t>(params.q) & 15) == 0) {
-        CUTE_UNROLL
-        for (int i = tid; i < H*(D_QK/8); i += 128) {
-            int row = i / (D_QK/8), col = (i % (D_QK/8))*8;
-            uint32_t dst = cute::cast_smem_ptr_to_uint(&sQ(row, col));
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(q + row*params.stride_q_h_q + col));
-        }
-        cutlass::arch::cpasync_barrier_arrive_noinc((uint64_t*)(&bar));
-    } else {
-        for (int i = tid; i < H*D_QK; i += 128) {
-            sQ(i / D_QK, i % D_QK) = q[(i / D_QK)*params.stride_q_h_q + i % D_QK];
-        }
-        fence_view_async_shared();
-        bar.arrive();
-    }
-}
-
 static __device__ __forceinline__ void devfunc(const SparseAttnFwdParams &params) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)) || (defined(__CLION_IDE__) || defined(__VSCODE_IDE__))
-    const int warpgroup_idx = cutlass::canonical_warp_group_idx();
-    const int warp_idx = cutlass::canonical_warp_idx_sync();
+    const unsigned warpgroup_idx = cutlass::canonical_warp_group_idx();
     const int idx_in_warpgroup = threadIdx.x % 128;
 
     extern __shared__ char wksp_buf[];
     SharedMemoryPlan &plan = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
 
-    if (warp_idx == 0 && elect_one_sync()) {
-        CUTE_UNROLL
-        for (int buf = 0; buf < 2; ++buf) {
-            CUTE_UNROLL
-            for (int half = 0; half < 2; ++half) {
-                plan.bar_k_ready[buf][half].init(128);
-                plan.bar_k_free[buf][half].init(128);
-            }
-            plan.bar_is_kv_valid_ready[buf].init(16);
-        }
-        plan.bar_q_ready.init(128);
-        plan.bar_q_free.init(256);
-        fence_barrier_init();
-    }
-    __syncthreads();
+    Math::init_barriers(plan);
 
-    if (warpgroup_idx == 0 || warpgroup_idx == 1) {
+    if (warpgroup_idx < 2) {
         cutlass::arch::warpgroup_reg_alloc<216>();
-        const int lane_idx = threadIdx.x % 32;
-        const int warp_in_wg = idx_in_warpgroup / 32;
-        const int row0 = get_AorC_row_idx(0, idx_in_warpgroup);
-        const int row1 = get_AorC_row_idx(1, idx_in_warpgroup);
-        const uint32_t wg_sync = warpgroup_idx ? NamedBarriers::wg1_sync : NamedBarriers::wg0_sync;
-        Tensor sQ = make_tensor(make_smem_ptr(plan.q.data()), SmemLayoutQ{});
-        Tensor sK = make_tensor(make_smem_ptr(plan.k[warpgroup_idx].data()), SmemLayoutK{});
-        Tensor sP = make_tensor(make_smem_ptr(plan.p[warpgroup_idx].data()), SmemLayoutP{});
-        Tensor sPt = make_tensor(make_smem_ptr(plan.p[warpgroup_idx].data()), SmemLayoutPTransposed{});
-        Tensor rO = partition_fragment_C(TiledMMA_PV{}, Shape<Int<D_V>, Int<H>>{});
-        Tensor rS = partition_fragment_C(TiledMMA_QK{}, Shape<Int<B_TOPK>, Int<H>>{});
-        Tensor rP = make_fragment_like<bf16>(rS);
-
-        int k_phase = 0, q_phase = 0;
+        typename Math::Phases phases;
         CUTE_NO_UNROLL
         for (int s_q_idx = blockIdx.x; s_q_idx < params.s_q; s_q_idx += gridDim.x) {
-            const int num_blocks = ku::ceil_div(get_topk_length(params, s_q_idx), (int)B_TOPK);
-            float rM[NUM_COLS], rL[NUM_COLS];
-            CUTE_UNROLL
-            for (int s = 0; s < NUM_COLS; ++s) {
-                rM[s] = MAX_INIT_VAL;
-                rL[s] = 0.0f;
-            }
-            cute::fill(rO, 0.0f);
-
-            plan.bar_q_ready.wait(q_phase);
-            q_phase ^= 1;
-            if (warpgroup_idx >= num_blocks)
-                plan.bar_q_free.arrive();
-
-            CUTE_NO_UNROLL
-            for (int block_idx = warpgroup_idx; block_idx < num_blocks; block_idx += 2) {
-                // S^T = K Q^T
-                CUTE_UNROLL
-                for (int half = 0; half < 2; ++half) {
-                    plan.bar_k_ready[warpgroup_idx][half].wait(k_phase);
-                    CUTE_UNROLL
-                    for (int tile_idx = k_half_begin(half); tile_idx < k_half_end(half); ++tile_idx) {
-                        Tensor sK_tile = flat_divide(sK, Tile<Int<B_TOPK>, _64>{})(_, _, _0{}, tile_idx);
-                        Tensor sQ_tile = flat_divide(sQ, Tile<Int<H>, _64>{})(_, _, _0{}, tile_idx);
-                        gemm_ss(tile_idx == 0, TiledMMA_QK{}, sK_tile, sQ_tile, rS, idx_in_warpgroup);
-                    }
-                }
-                warpgroup_commit_batch();
-                warpgroup_wait<0>();
-                if (block_idx + 2 >= num_blocks)
-                    plan.bar_q_free.arrive();
-
-                // Mask invalid keys (rows), scale, and reduce the column max over the 4 warps
-                plan.bar_is_kv_valid_ready[warpgroup_idx].wait(k_phase);
-                const bool is_valid0 = plan.is_kv_valid[warpgroup_idx][row0];
-                const bool is_valid1 = plan.is_kv_valid[warpgroup_idx][row1];
-                const float scale = params.sm_scale_div_log2;
-                CUTE_UNROLL
-                for (int s = 0; s < NUM_COLS; ++s) {
-                    int i = (s/2)*4 + (s&1);
-                    rS(i) = is_valid0 ? rS(i)*scale : -INFINITY;
-                    rS(i+2) = is_valid1 ? rS(i+2)*scale : -INFINITY;
-                    float cur_max = max(rS(i), rS(i+2));
-                    cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 4));
-                    cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 8));
-                    cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 16));
-                    if (lane_idx < 4)
-                        plan.col_max[warpgroup_idx][warp_in_wg][get_col(s, idx_in_warpgroup)] = cur_max;
-                }
-                NamedBarrier::arrive_and_wait(128, wg_sync);
-
-                float scale_for_o[NUM_COLS];
-                CUTE_UNROLL
-                for (int s = 0; s < NUM_COLS; ++s) {
-                    const int col = get_col(s, idx_in_warpgroup);
-                    float new_max = rM[s];
-                    CUTE_UNROLL
-                    for (int w = 0; w < 4; ++w)
-                        new_max = max(new_max, plan.col_max[warpgroup_idx][w][col]);
-                    scale_for_o[s] = exp2f(rM[s] - new_max);
-                    rM[s] = new_max;
-
-                    int i = (s/2)*4 + (s&1);
-                    float p0 = exp2f(rS(i) - new_max), p1 = exp2f(rS(i+2) - new_max);
-                    rL[s] = rL[s]*scale_for_o[s] + (p0 + p1);
-                    rP(i) = (bf16)p0;
-                    rP(i+2) = (bf16)p1;
-                }
-
-                // Save P^T (the previous PV has finished reading it), rescale O^T
-                {
-                    auto r2s_copy = make_tiled_copy_C(Copy_Atom<STSM_T, bf16>{}, TiledMMA_QK{});
-                    ThrCopy thr_copy = r2s_copy.get_slice(idx_in_warpgroup);
-                    cute::copy(r2s_copy, thr_copy.retile_S(rP), thr_copy.partition_D(sPt));
-                }
-                fence_view_async_shared();
-                CUTE_UNROLL
-                for (int i = 0; i < size(rO); ++i)
-                    rO(i) *= scale_for_o[get_col_slot(i)];
-                // Also guarantees that all warps have read col_max before it is rewritten
-                NamedBarrier::arrive_and_wait(128, wg_sync);
-
-                // O^T += V^T P^T, one half of the value dims at a time so that the
-                // first half of the buffer is released early
-                CUTE_UNROLL
-                for (int half = 0; half < 2; ++half) {
-                    Tensor sVt = make_tensor(make_smem_ptr(plan.k[warpgroup_idx].data() + half*(B_TOPK*D_V/2)), SmemLayoutHalfVt{});
-                    Tensor rO_half = make_tensor(rO.data() + half*HALF_O, partition_fragment_C(TiledMMA_PV{}, Shape<Int<D_V/2>, Int<H>>{}).layout());
-                    gemm_ss(false, TiledMMA_PV{}, sVt, sP, rO_half, idx_in_warpgroup);
-                    warpgroup_commit_batch();
-                }
-                warpgroup_wait<1>();
-                plan.bar_k_free[warpgroup_idx][0].arrive();
-                warpgroup_wait<0>();
-                plan.bar_k_free[warpgroup_idx][1].arrive();
-
-                k_phase ^= 1;
-            }
-
-            // Reduce L over the threads of this warpgroup holding the same head column
-            CUTE_UNROLL
-            for (int s = 0; s < NUM_COLS; ++s) {
-                rL[s] += __shfl_xor_sync(0xffffffff, rL[s], 4);
-                rL[s] += __shfl_xor_sync(0xffffffff, rL[s], 8);
-                rL[s] += __shfl_xor_sync(0xffffffff, rL[s], 16);
-                if (lane_idx < 4) {
-                    plan.col_sum[warpgroup_idx][warp_in_wg][get_col(s, idx_in_warpgroup)] = rL[s];
-                    if (warp_in_wg == 0)
-                        plan.final_max[warpgroup_idx][get_col(s, idx_in_warpgroup)] = rM[s];
-                }
-            }
-            NamedBarrier::arrive_and_wait(256, NamedBarriers::epilogue_sync);
-
-            // Merge the two partial softmax states; own_factors scales this warpgroup's O^T.
-            // rO is only indexed with compile-time offsets below, otherwise it would be
-            // demoted to local memory.
-            float own_factors[NUM_COLS];
-            CUTE_UNROLL
-            for (int s = 0; s < NUM_COLS; ++s) {
-                const int head = get_col(s, idx_in_warpgroup);
-                const float m0 = plan.final_max[0][head], m1 = plan.final_max[1][head];
-                const float m = max(m0, m1);
-                float l0 = 0.0f, l1 = 0.0f;
-                CUTE_UNROLL
-                for (int w = 0; w < 4; ++w) {
-                    l0 += plan.col_sum[0][w][head];
-                    l1 += plan.col_sum[1][w][head];
-                }
-                const float scale0 = exp2f(m0 - m), scale1 = exp2f(m1 - m);
-                const float l = l0*scale0 + l1*scale1;
-                float attn_sink = params.attn_sink == nullptr ? -CUDART_INF_F : params.attn_sink[head]*CUDART_L2E_F;
-                float scale_factor = l == 0.0f ? 0.0f : 1.0f / (l + exp2f(attn_sink - m));    // The output should be 0 whatever attn_sink is
-                own_factors[s] = (warpgroup_idx == 0 ? scale0 : scale1)*scale_factor;
-                if (threadIdx.x < 4) {
-                    int64_t g_offset = (int64_t)s_q_idx*params.h_q + head;
-                    params.max_logits[g_offset] = l == 0.0f ? -CUDART_INF_F : m*CUDART_LN2_F;
-                    params.lse[g_offset] = l == 0.0f ? CUDART_INF_F : logf(l) + m*CUDART_LN2_F;
-                }
-            }
-
-            // Warpgroup w keeps the value dims [w*256, w*256+256). The other half of
-            // each partial O^T is handed over through the exchange buffer, in
-            // accumulator order so that the thread with the same index reads it: WG1
-            // writes first, then each WG0 thread reads its slots and refills them.
-            float* exchange = plan.epilogue.exchange;
-            auto rOb = make_fragment_like<bf16>(partition_fragment_C(TiledMMA_PV{}, Shape<Int<D_V/2>, Int<H>>{}));
-            auto put_peer_half = [&](auto wg) {
-                constexpr int WG = decltype(wg)::value;
-                CUTE_UNROLL
-                for (int i = 0; i < HALF_O; i += 2) {
-                    *reinterpret_cast<float2*>(&exchange[(i/2*128 + idx_in_warpgroup)*2]) =
-                        make_float2(rO((WG^1)*HALF_O + i)*own_factors[get_col_slot(i)], rO((WG^1)*HALF_O + i + 1)*own_factors[get_col_slot(i+1)]);
-                }
-            };
-            auto merge_own_half = [&](auto wg) {
-                constexpr int WG = decltype(wg)::value;
-                CUTE_UNROLL
-                for (int i = 0; i < HALF_O; i += 2) {
-                    float2 peer = *reinterpret_cast<const float2*>(&exchange[(i/2*128 + idx_in_warpgroup)*2]);
-                    rOb(i) = (bf16)(rO(WG*HALF_O + i)*own_factors[get_col_slot(i)] + peer.x);
-                    rOb(i+1) = (bf16)(rO(WG*HALF_O + i + 1)*own_factors[get_col_slot(i+1)] + peer.y);
-                }
-            };
-            if (warpgroup_idx == 1)
-                put_peer_half(Int<1>{});
-            NamedBarrier::arrive_and_wait(256, NamedBarriers::epilogue_sync);
-            if (warpgroup_idx == 0) {
-                merge_own_half(Int<0>{});
-                put_peer_half(Int<0>{});
-            }
-            NamedBarrier::arrive_and_wait(256, NamedBarriers::epilogue_sync);
-            if (warpgroup_idx == 1)
-                merge_own_half(Int<1>{});
-            NamedBarrier::arrive_and_wait(256, NamedBarriers::epilogue_sync);
-
-            // O^T -> sO [head][dim], reusing the exchange buffer
-            {
-                Tensor sOt = make_tensor(make_smem_ptr(plan.epilogue.o + warpgroup_idx*(D_V/2)), SmemLayoutOTransposed{});
-                auto r2s_copy = make_tiled_copy_C(Copy_Atom<STSM_T, bf16>{}, TiledMMA_PV{});
-                ThrCopy thr_copy = r2s_copy.get_slice(idx_in_warpgroup);
-                cute::copy(r2s_copy, thr_copy.retile_S(rOb), thr_copy.partition_D(sOt));
-            }
-            NamedBarrier::arrive_and_wait(256, NamedBarriers::epilogue_sync);
-
-            // `out` may be a head slice of a padded buffer, so index through the
-            // output strides; the vector path additionally needs 16B-aligned rows.
-            // The next query's epilogue only rewrites the buffer after its first
-            // epilogue barrier, which both warpgroups reach after this store.
-            const bf16* sO = plan.epilogue.o;
-            const int64_t out_row = (int64_t)s_q_idx*params.stride_out_s_q;
-            if ((reinterpret_cast<uintptr_t>(params.out) & 15) == 0 && params.stride_out_s_q % 8 == 0 && params.stride_out_h_q % 8 == 0) {
-                for (int i = threadIdx.x; i < H*(D_V/8); i += 256) {
-                    int head = i / (D_V/8), col = (i % (D_V/8))*8;
-                    *reinterpret_cast<uint4*>(params.out + out_row + (int64_t)head*params.stride_out_h_q + col) =
-                        *reinterpret_cast<const uint4*>(sO + head*O_LD + col);
-                }
-            } else {
-                for (int i = threadIdx.x; i < H*D_V; i += 256) {
-                    int head = i / D_V, col = i % D_V;
-                    params.out[out_row + (int64_t)head*params.stride_out_h_q + col] = sO[head*O_LD + col];
-                }
-            }
+            const int num_blocks = ku::ceil_div(get_topk_length(params, s_q_idx), int(B_TOPK));
+            const int64_t row = int64_t(s_q_idx)*params.h_q;
+            Math::compute(plan, phases, warpgroup_idx, num_blocks, params.sm_scale_div_log2, params.attn_sink, {
+                params.out + int64_t(s_q_idx)*params.stride_out_s_q, params.stride_out_h_q,
+                params.lse + row, params.max_logits + row
+            });
         }
     } else {
         // Producer warpgroup
@@ -405,7 +55,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnFwdParams &params
         int idx_in_group = idx_in_warpgroup % GROUP_SIZE;
         int group_idx = idx_in_warpgroup / GROUP_SIZE;
 
-        bf16* my_sKV_base = &(make_tensor(make_smem_ptr(plan.k[0].data()), SmemLayoutKTiles<1>{})(group_idx, idx_in_group*8));
+        bf16* my_sKV_base = &(make_tensor(make_smem_ptr(plan.k[0].data()), typename Math::template SmemLayoutKTiles<1>{})(group_idx, idx_in_group*8));
         const bf16* my_gKV_base = params.kv + idx_in_group*8;
         int64_t cache_policy = createpolicy_evict_last();
         // Rows that are not 16B aligned fall back to scalar loads
@@ -427,7 +77,8 @@ static __device__ __forceinline__ void devfunc(const SparseAttnFwdParams &params
                 q_free_phase ^= 1;
             }
             is_first_query = false;
-            load_q(params, plan.q.data(), s_q_idx, idx_in_warpgroup, plan.bar_q_ready);
+            const bf16* q = params.q + int64_t(s_q_idx)*params.stride_q_s_q;
+            Math::load_q(plan, q, params.stride_q_h_q, idx_in_warpgroup);
 
             CUTE_NO_UNROLL
             for (int block_idx = 0; block_idx < num_blocks; ++block_idx) {
@@ -449,7 +100,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnFwdParams &params
                         CUTE_UNROLL
                         for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
                             CUTE_UNROLL
-                            for (int tile_idx = k_half_begin(half); tile_idx < k_half_end(half); ++tile_idx) {
+                            for (int tile_idx = Math::k_half_begin(half); tile_idx < Math::k_half_end(half); ++tile_idx) {
                                 cp_async_cacheglobal_l2_prefetch_256B(
                                     my_gKV_base + token_offsets[local_row] + tile_idx*64,
                                     my_sKV_base + (buf*B_TOPK*D_QK + tile_idx*(B_TOPK*64) + local_row*NUM_GROUPS*64),
@@ -463,7 +114,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnFwdParams &params
                         CUTE_UNROLL
                         for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
                             CUTE_UNROLL
-                            for (int tile_idx = k_half_begin(half); tile_idx < k_half_end(half); ++tile_idx) {
+                            for (int tile_idx = Math::k_half_begin(half); tile_idx < Math::k_half_end(half); ++tile_idx) {
                                 bf16 chunk[8];
                                 CUTE_UNROLL
                                 for (int i = 0; i < 8; ++i)
