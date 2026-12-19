@@ -525,6 +525,55 @@ deep_gemm.fp8_einsum("bhr,hdr->bhd", (out_fp8, out_sf), (wv_proj_fp8, wv_sf), wv
 
 You may refer to the fused kernel's test script ([tests/test_fused_norm_rope_attn_rope_cast.py](tests/test_fused_norm_rope_attn_rope_cast.py)) for a complete example.
 
+#### Head-major sparse decode on Hopper
+
+On SM90, `fused_norm_rope_attn_rope_cast.decode_head_major` accepts unrotated,
+head-major BF16 queries of shape `[tokens, 64, 512]`. Each CTA processes all
+selected KV entries of one query at a time. The same launch applies Q RoPE,
+sparse attention, inverse output RoPE and per-128-channel FP8 quantization.
+Both the primary cache and the optional second cache use the 584-byte paged
+format. Each index row is padded to a multiple of 64. This entry point is
+explicit so callers can select split-KV for workloads with few queries.
+
+```python
+x, scales, lse = fused_norm_rope_attn_rope_cast.decode_head_major(
+    q, k_cache, indices, token_positions, cos_sin_cache, sm_scale,
+    attn_sink=attn_sink, topk_length=topk_length,
+    extra_k_cache=extra_k_cache, extra_indices_in_kvcache=extra_indices,
+    extra_topk_length=extra_topk_length,
+)
+```
+
+The E4M3 output has shape `[tokens, 8, 4096]` with the eight heads of each
+group in their original order. Each 128 consecutive channels share
+one FP32 power-of-two dequantization scale. Scales have shape `[tokens, 8, 32]`
+and unit token stride, ready for a Hopper block-scaled FP8 grouped projection.
+LSE is FP32 with shape `[tokens, 64]`.
+
+To reproduce the Hopper comparison with vLLM split-KV from a clean checkout,
+follow the [SM90 benchmark instructions](benchmark/sm90_fused_attention.md#decode).
+
+### Hopper head-major sparse prefill
+
+For DSV4.1 with 64 local query heads, `prefill_head_major` accepts unrotated
+BF16 Q, gathered BF16 KV of shape `[s_kv, 1, 512]` with RoPE already applied,
+and int32 indices of shape `[tokens, 1, topk]`. Each CTA computes all selected
+KV entries for one query, applies inverse RoPE and emits K128 E4M3 activations
+and FP32 scales in the same layout as `decode_head_major`.
+
+```python
+x, scales, max_logits, lse = fused_norm_rope_attn_rope_cast.prefill_head_major(
+    q, kv, indices, token_positions, cos_sin_cache, sm_scale,
+    attn_sink=attn_sink, topk_length=topk_length,
+)
+```
+
+For mixed steps, allocate one activation and scale buffer pair for all token
+rows. Pass `out=(x[D:], scales[D:])` to prefill and `out=(x[:D], scales[:D])`
+to decode, where `D` is the number of decode query rows. A single grouped
+output projection can then consume the full pair. For full-width and causal
+prefill measurements, see the [Hopper benchmark](benchmark/sm90_fused_attention.md#prefill).
+
 ## Acknowledgement
 
 FlashMLA is inspired by [FlashAttention 2&3](https://github.com/dao-AILab/flash-attention/) and [cutlass](https://github.com/nvidia/cutlass) projects.

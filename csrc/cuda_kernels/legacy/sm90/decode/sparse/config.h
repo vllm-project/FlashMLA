@@ -142,9 +142,15 @@ enum NamedBarriers : uint32_t {
 
 
 // Synchronize all threads within the cluster (which processes one q token)
+template<bool FUSED>
 static __forceinline__ __device__ void sync_all_threads_in_cluster() {
     if constexpr (CLUSTER_SIZE == 1) {
-        __syncthreads();
+        if constexpr (FUSED) {
+            // The producer reaches this barrier in the next row, after prefetching its first KV block.
+            cutlass::arch::NamedBarrier(NUM_THREADS, NamedBarriers::batch_loop_sync).arrive_and_wait_unaligned();
+        } else {
+            __syncthreads();
+        }
     } else {
         ku::barrier_cluster_arrive_relaxed();
         ku::barrier_cluster_wait_acquire();
@@ -268,7 +274,7 @@ static __forceinline__ __device__ void store_o(
 }
 
 
-template<typename TMAParams>
+template<bool FUSED = false, typename TMAParams>
 static __device__ __forceinline__ void
 devfunc(const SparseAttnDecodeParams &params, const TMAParams &tma_params);
 
