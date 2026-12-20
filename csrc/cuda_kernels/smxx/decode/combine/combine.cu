@@ -61,8 +61,10 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const SparseAttnDecodeParams para
         }
     }
 
-    const int start_split_idx = __ldg(params.num_splits_ptr + batch_idx);
-    const int end_split_idx = __ldg(params.num_splits_ptr + batch_idx + 1);
+    // The primary kernel may write num_splits_ptr (SM90 ETAP decode does), so wait before reading it.
+    cudaGridDependencySynchronize();
+    const int start_split_idx = params.num_splits_ptr[batch_idx];
+    const int end_split_idx = params.num_splits_ptr[batch_idx + 1];
     const int my_num_splits = end_split_idx - start_split_idx;
     if (my_num_splits == 1) {
         return;
@@ -82,10 +84,6 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const SparseAttnDecodeParams para
     );
     
     __shared__ float smem_buf[BLOCK_SIZE_M][MAX_SPLITS];
-
-
-    // Wait for the previous kernel (the MLA kernel) to finish
-    cudaGridDependencySynchronize();
 
     // Prefetch
     static_assert(HEAD_DIM_V % (32*4) == 0);
@@ -174,7 +172,8 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const SparseAttnDecodeParams para
         }
         
         const int h_q_idx = h_block_idx*BLOCK_SIZE_M + warp_idx;
-        bf16* o_ptr = params.out + batch_idx*params.stride_o_b + s_q_idx*params.stride_o_s_q + h_q_idx*params.stride_o_h_q;
+        bf16* o_ptr = params.out + int64_t(batch_idx)*params.stride_o_b
+            + int64_t(s_q_idx)*params.stride_o_s_q + int64_t(h_q_idx)*params.stride_o_h_q;
 
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < ELEMS_PER_THREAD; ++i) {
