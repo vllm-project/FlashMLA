@@ -680,6 +680,9 @@ sparse_attn_decode_interface(
     }
 
     DecodeImplMeta impl_meta = impl->get_meta(h_q, s_q);
+    if (!must_split_kv && impl_meta.num_sm_parts == 1) {
+        enable_split_kv = false;
+    }
 
     // The SM90 64/128-head kernels and the preserved NVFP4 kernel always need
     // split metadata. Other kernels split only when a request has enough work.
