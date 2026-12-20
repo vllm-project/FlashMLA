@@ -1,4 +1,4 @@
-from typing import Optional, Tuple
+from typing import Optional, Tuple, cast
 import dataclasses
 
 import torch
@@ -82,13 +82,17 @@ def flash_mla_with_kvcache(
     """
     Arguments:
         q: (batch_size, seq_len_q, num_heads_q, head_dim).
+                Sparse decode on SM90 accepts 8, 16 or 32 query heads for V3.2, V4 and V4.1,
+                and 64 or 128 for V3.2 and V4. SM100 accepts 64 or 128.
         k_cache: (num_blocks, page_block_size, num_heads_k, head_dim).
                 Different modes (including fp8/bf16, and sparsity) has different KV cache layouts. See comments below for details.
                 The KV cache must be contiguously valid for sparse attention on sm100. Here "contiguously valid" means that every byte, from the very beginning of the KV cache, till the last byte in the KV cache, is valid memory address to visit (i.e. won't IMA). In other words, the KV cache could be a slice of a larger array, but cannot be a list of disjoint memory blocks.
         block_table: (batch_size, max_num_blocks_per_seq), torch.int32. Can be None when sparse attention is used.
         cache_seqlens: (batch_size), torch.int32. Can be None when sparse attention is used.
         head_dim_v: Head_dim of v. Must be 512
-        sched_meta: FlashMLASchedMeta, return by get_mla_metadata. You may reuse the same sched_meta across different invocations, but only when the tensor shapes and the values of cache_seqlens, topk_length, and extra_topk_length remain the same.
+        tile_scheduler_metadata: FlashMLASchedMeta returned by get_mla_metadata. Reuse it with the same
+                tensor shapes and lengths. SM90 sparse decode with 8/16/32 heads reads topk_length and
+                extra_topk_length on every call, so their values may change even during CUDA graph replay.
         num_splits_placeholder: must be "None" (to be compatible with the old interface).
         softmax_scale: float. The scaling of QK^T before applying softmax. Default to 1 / sqrt(head_dim_k).
         causal: bool. Whether to apply causal attention mask. Only valid for dense attention
@@ -103,9 +107,11 @@ def flash_mla_with_kvcache(
         topk_length/extra_topk_length: (batch_size, ), torch.int32. If provided, only the leftmost topk_length indices will be processed. Useful when the actual topk for different queries are different so that we can save some computation, compared to masking.
         enable_batch_invariant: bool. If True, split-KV decoding is disabled so that the result does not
                 depend on how the batch is partitioned. It must keep the same value across every reuse of
-                a given sched_meta. The SM90 kernels and the NVFP4 cache have no unsplit path and reject
-                it.
-        out: Optional pre-allocated output tensor with shape (batch_size, seq_len_q, num_heads_q, head_dim_v), same dtype as q, and contiguous. If provided, the result will be written into this buffer to avoid allocation. For dense attention, only num_heads_k == 1 (MLA) is supported.
+                a given sched_meta. SM90 sparse decode with 64/128 heads and the NVFP4 cache reject it.
+        out: Optional pre-allocated output tensor with shape (batch_size, seq_len_q, num_heads_q, head_dim_v)
+                and the same dtype as q. SM90 sparse decode with 8/16/32 heads accepts padded, sliced or
+                permuted rows with a contiguous last dimension and no overlap. Use contiguous output for
+                other paths. For dense attention, only num_heads_k == 1 (MLA) is supported.
     
     For DeepSeek V3, DeepSeek V3.1, and DeepSeek V3.2:
         head_dim should be 576 while head_dim_v should be 512.
@@ -260,6 +266,140 @@ def flash_mla_sparse_fwd(
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length, out
     )
     return results
+
+
+
+def flash_mla_sparse_mqa_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    attn_sink: Optional[torch.Tensor] = None,
+    topk_length: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    num_splits: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Sparse MQA prefill: top-k attention over [K | V] rows (SM100 only).
+
+    Same kernels and semantics as flash_mla_sparse_fwd, but scores use the first
+    256 columns of each kv row and the output is the softmax-weighted sum of its
+    last 256 columns. Any head count from 1 to 128 works without copies.
+
+    Arguments:
+        q: (s_q, h_q, 256), bfloat16, 1 <= h_q <= 128.
+        kv: (s_kv, 1, 512), bfloat16 rows laid out [K (256) | V (256)]; rows may be strided.
+        indices: (s_q, 1, topk), int32, topk a positive multiple of 128. Invalid indices should be -1 or >= s_kv.
+        sm_scale: float.
+        attn_sink: Optional (h_q,), float32.
+        topk_length: Optional (s_q,), int32.
+        out: Optional pre-allocated (s_q, h_q, 256) bfloat16 contiguous output.
+        num_splits: Optional int >= 1 (None picks automatically from s_q, h_q, and SM count).
+
+    Return:
+        (output (s_q, h_q, 256) bfloat16, max_logits (s_q, h_q) float32, lse (s_q, h_q) float32)
+    """
+    if q.dim() != 3 or q.shape[-1] != 256 or not 1 <= q.shape[1] <= 128:
+        raise ValueError(
+            f"Sparse MQA prefill needs q of shape [s_q, 1 to 128, 256], got {list(q.shape)}"
+        )
+    if kv.dim() != 3 or kv.shape[1:] != (1, 512):
+        raise ValueError(
+            f"Sparse MQA prefill needs [K | V] rows of shape [s_kv, 1, 512], got {list(kv.shape)}"
+        )
+    if num_splits is not None and num_splits < 1:
+        raise ValueError(f"num_splits must be None or at least 1, got {num_splits}")
+    results = flash_mla_cuda.sparse_mqa_prefill_fwd(
+        q,
+        kv,
+        indices,
+        sm_scale,
+        attn_sink,
+        topk_length,
+        out,
+        0 if num_splits is None else num_splits,
+    )
+    return cast(Tuple[torch.Tensor, torch.Tensor, torch.Tensor], tuple(results))
+
+
+def flash_mla_sparse_mqa_fp8_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    attn_sink: Optional[torch.Tensor] = None,
+    topk_length: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    num_splits: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Sparse MQA prefill over a 528-byte FP8 KV cache (SM100 only).
+
+    Each kv row is [K e4m3 (256 B) | V e4m3 (256 B) | 4 fp32 scales (16 B)],
+    with scale i covering values [128 * i, 128 * i + 128) of the row (K uses
+    scales 0-1, V uses scales 2-3). Scales must be powers of two so dequantization
+    into bfloat16 is exact. Q stays bfloat16. Any head count from 1 to 128 works
+    without copies (above 64 heads each query runs as two blocks of 64 heads).
+
+    Arguments:
+        q: (s_q, h_q, 256), bfloat16, 1 <= h_q <= 128.
+        kv: (s_kv, 1, 528), uint8 FP8 rows; row stride must be a multiple of 16 bytes.
+        indices, sm_scale, attn_sink, topk_length, out, num_splits: as in flash_mla_sparse_mqa_fwd.
+
+    Return:
+        (output (s_q, h_q, 256) bfloat16, max_logits (s_q, h_q) float32, lse (s_q, h_q) float32)
+    """
+    if q.dim() != 3 or q.shape[-1] != 256 or not 1 <= q.shape[1] <= 128:
+        raise ValueError(
+            f"Sparse MQA prefill needs q of shape [s_q, 1 to 128, 256], got {list(q.shape)}"
+        )
+    if kv.dim() != 3 or kv.shape[1:] != (1, 528) or kv.dtype != torch.uint8:
+        raise ValueError(
+            f"FP8 sparse MQA prefill needs uint8 rows of shape [s_kv, 1, 528], got {kv.dtype} {list(kv.shape)}"
+        )
+    if num_splits is not None and num_splits < 1:
+        raise ValueError(f"num_splits must be None or at least 1, got {num_splits}")
+    results = flash_mla_cuda.sparse_mqa_prefill_fwd(
+        q,
+        kv,
+        indices,
+        sm_scale,
+        attn_sink,
+        topk_length,
+        out,
+        0 if num_splits is None else num_splits,
+    )
+    return cast(Tuple[torch.Tensor, torch.Tensor, torch.Tensor], tuple(results))
+
+
+def sparse_mqa_fp8_gather_bf16(
+    kv: torch.Tensor,
+    rows: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    Dequantize 528-byte FP8 sparse MQA rows into bfloat16 [K | V] rows (SM100 only).
+
+    out[i] = dequant(kv[rows[i]]), and zeros where rows[i] is outside [0, s_kv).
+    Intended for long prefills that dequantize shared context rows once into a
+    bfloat16 workspace before calling flash_mla_sparse_mqa_fwd.
+
+    Arguments:
+        kv: (s_kv, 1, 528), uint8 FP8 rows (16 B aligned).
+        rows: (num_rows,), int32 row ids.
+        out: Optional (num_rows, 1, 512), bfloat16 output (16 B aligned rows).
+
+    Return:
+        out: (num_rows, 1, 512), bfloat16.
+    """
+    if kv.dim() != 3 or kv.shape[1:] != (1, 528) or kv.dtype != torch.uint8:
+        raise ValueError(
+            f"Needs uint8 FP8 rows of shape [s_kv, 1, 528], got {kv.dtype} {list(kv.shape)}"
+        )
+    if out is None:
+        out = torch.empty(rows.shape[0], 1, 512, device=kv.device, dtype=torch.bfloat16)
+    flash_mla_cuda.sparse_mqa_fp8_gather_bf16(kv, rows, out)
+    return out
 
 
 def _flash_attn_varlen_forward(

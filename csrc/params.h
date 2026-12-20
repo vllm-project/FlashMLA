@@ -63,7 +63,7 @@ enum class SparseAttnFwdMode {
 template<SparseAttnFwdMode FWD_MODE>
 inline constexpr bool is_decode_v = FWD_MODE == SparseAttnFwdMode::Decode || FWD_MODE == SparseAttnFwdMode::DecodeWithSplitKV;
 
-// Head counts handled by the SM90 small-heads prefill kernel.
+// Head counts handled by the SM90 ETAP sparse prefill and decode kernels.
 inline constexpr bool is_sm90_small_heads_h_q(int h_q) {
     return h_q == 8 || h_q == 16 || h_q == 32;
 }
@@ -99,6 +99,19 @@ struct SparseAttnFwdParams {
     int num_sm;                 // Number of SMs available for this kernel launch
     stream_t stream;
 };
+
+struct SparseMqaFwdParams : SparseAttnFwdParams {
+    int num_splits;  // 1 = no split
+    int split_num_blocks;
+    float* __restrict__ o_accum;           // [num_splits, s_q, h_q, d_v]
+    float* __restrict__ lse_accum;         // [num_splits, s_q, h_q]
+    float* __restrict__ max_logits_accum;  // [num_splits, s_q, h_q]
+};
+
+// d_qk = 256 selects sparse MQA in the SM100 sparse prefill kernels
+template <int D_QK>
+using SparseFwdParamsT =
+    std::conditional_t<D_QK == 256, SparseMqaFwdParams, SparseAttnFwdParams>;
 
 // Tile scheduling metadata for split-KV decoding. Each entry describes
 // the work assignment for one SM partition (i.e. a contiguous range of requests and KV blocks).

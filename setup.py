@@ -35,6 +35,13 @@ CUDA_KERNEL_SOURCES = [
     "csrc/cuda_kernels/sm100/prefill/sparse/fwd/head64/instantiations/phase1_h64_k512.cu",
     "csrc/cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/instantiations/phase1_k512.cu",
 
+    # sm100 sparse MQA prefill (bf16 [K|V] and 528B fp8 [K|V|scales], top-k split combine, fp8 gather)
+    "csrc/cuda_kernels/sm100/prefill/sparse/mqa/combine.cu",
+    "csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_bf16/phase1.cu",
+    "csrc/cuda_kernels/sm100/prefill/sparse/mqa/head128_bf16/phase1.cu",
+    "csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_fp8/phase1.cu",
+    "csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_fp8/gather.cu",
+
     # sm100 sparse decode, head64 and (through the small-topk prefill kernel) head128
     "csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64.cu",
     "csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64_no_split.cu",
@@ -67,6 +74,7 @@ LEGACY_KERNEL_SOURCES = [
     "csrc/cuda_kernels/legacy/sm90/decode/dense/instantiations/bf16.cu",
 
     # sm90 sparse decode
+    "csrc/cuda_kernels/legacy/sm90/decode/sparse/instantiations/etap.cu",
     "csrc/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v4_persistent_h64.cu",
     "csrc/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v4_persistent_h128.cu",
     "csrc/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v32_persistent_h64.cu",
