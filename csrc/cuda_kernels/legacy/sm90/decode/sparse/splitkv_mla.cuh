@@ -14,6 +14,7 @@
 #include "cuda_kernels/legacy/utils.h"
 #include "components/dequant.h"
 #include "components/helpers.h"
+#include "../../prefill/sparse/head_major_output.cuh"
 #include "config.h"
 using namespace cute;
 
@@ -24,7 +25,7 @@ using cutlass::arch::fence_view_async_shared;
 using cutlass::arch::NamedBarrier;
 using fp8_e8m0 = __nv_fp8_e8m0;
 
-template<
+template<bool DEFER,
     typename Tensor0,
     typename Tensor1,
     typename Tensor2
@@ -39,7 +40,7 @@ __forceinline__ __device__ void scale_softmax(
     float rL[2],
     bool is_kv_valid[],
     int block_idx,
-    int idx_in_warpgroup
+    int idx_in_warpgroup, float (&deferred)[2]
 ) {
     float scale_for_olds[2];
     CUTE_UNROLL
@@ -64,9 +65,11 @@ __forceinline__ __device__ void scale_softmax(
         float scale_for_old = exp2f(old_max - rM[local_row_idx]);
         scale_for_olds[local_row_idx] = scale_for_old;
 
-        CUTE_UNROLL
-        for (int i = 0; i < size(cur_rO); ++i) {
-            cur_rO(i) *= scale_for_old;
+        if constexpr (DEFER) {
+            deferred[local_row_idx] = scale_for_old;
+        } else {
+            CUTE_UNROLL
+            for (int i = 0; i < size(cur_rO); ++i) cur_rO(i) *= scale_for_old;
         }
 
         float cur_sum = 0;
@@ -84,12 +87,11 @@ __forceinline__ __device__ void scale_softmax(
 }
 
 template<ModelType MODEL_TYPE, int NUM_HEADS>
-template<typename TMAParams>
+template<bool FUSED, typename TMAParams>
 __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnDecodeParams &params, const TMAParams &tma_params) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)) || (defined(__CLION_IDE__) || defined(__VSCODE_IDE__))
     const int head_block_idx = NUM_M_BLOCKS == 1 ? 0 : blockIdx.x;
     const int s_q_idx = blockIdx.y;
-    const int partition_idx = blockIdx.z;
     const int idx_in_cluster = CLUSTER_SIZE == 1 ? 0 : head_block_idx % 2;
     const int warpgroup_idx = cutlass::canonical_warp_group_idx();
     const int idx_in_warpgroup = threadIdx.x % 128;
@@ -101,20 +103,23 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
     Tensor sQ = make_tensor(make_smem_ptr(plan.q.data()), SmemLayoutQ{});
     Tensor sOBuf = make_tensor(make_smem_ptr(plan.u.oBuf.data()), SmemLayoutOBuf{});
     Tensor sOAccumBuf = make_tensor(make_smem_ptr(plan.u.oAccumBuf.data()), SmemLayoutOAccumBuf{});
-    Tensor sS = make_tensor(make_smem_ptr(plan.s.data()), SmemLayoutS{});
     float* sM = plan.sM;
     float* sL = plan.sL;
-    float* sScale = plan.sScale;
     
     // Prefetch TMA descriptors
     if (warp_idx == 0 && elect_one_sync()) {
         cute::prefetch_tma_descriptor(tma_params.tma_Q.get_tma_descriptor());
-        cute::prefetch_tma_descriptor(&tma_params.tensor_map_o);
+        if constexpr (!FUSED) cute::prefetch_tma_descriptor(&tma_params.tensor_map_o);
     }
     
     // Initialize TMA barriers
     if (warp_idx == 0 && elect_one_sync()) {
         plan.bar_q.init(1);
+        if constexpr (FUSED) {
+            // The single-CTA kernel reuses the otherwise idle peer barrier.
+            static_assert(CLUSTER_SIZE == 1);
+            plan.bar_k_remote_ready[0].init(256);
+        }
         if constexpr (CLUSTER_SIZE == 2) {
             CUTE_UNROLL
             for (int i = 0; i < NUM_K_BUFS; ++i) {
@@ -139,17 +144,28 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
     // Don't use PDL because of compiler bugs!
     // cudaGridDependencySynchronize();
     
-    DecodingSchedMeta sched_meta = params.tile_scheduler_metadata_ptr[partition_idx];
+    DecodingSchedMeta sched_meta{};
+    if constexpr (FUSED) {
+        // Each resident CTA owns a contiguous range of whole query rows.
+        static_assert(NUM_K_BUFS == 2 && cosize_v<SmemLayoutOBuf> <= cosize_v<SmemLayoutK>);
+        const int64_t num_ctas = gridDim.x;
+        sched_meta.begin_req_idx = int(int64_t(blockIdx.x) * params.b / num_ctas);
+        sched_meta.end_req_idx = int((int64_t(blockIdx.x) + 1) * params.b / num_ctas) - 1;
+    } else {
+        sched_meta = params.tile_scheduler_metadata_ptr[blockIdx.z];
+        if (sched_meta.begin_req_idx >= params.b) return;
+    }
 
-    if (sched_meta.begin_req_idx >= params.b) return;
-
-    if (warp_idx == 0 && elect_one_sync()) {
+    auto issue_q = [&](int row) {
         Tensor gQ = flat_divide(
-            tma_params.tma_Q.get_tma_tensor(tma_params.shape_Q)(_, _, s_q_idx, sched_meta.begin_req_idx),
+            tma_params.tma_Q.get_tma_tensor(tma_params.shape_Q)(_, _, s_q_idx, row),
             Tile<Int<BLOCK_M>, Int<HEAD_DIM_K>>{}
         )(_, _, head_block_idx, _0{});
         launch_tma_copy(tma_params.tma_Q, gQ, sQ, plan.bar_q, TMA::CacheHintSm90::EVICT_FIRST);
         plan.bar_q.arrive_and_expect_tx(BLOCK_M*HEAD_DIM_K*sizeof(bf16));
+    };
+    if (warp_idx == 0 && elect_one_sync()) {
+        issue_q(sched_meta.begin_req_idx);
     }
 
     ku::barrier_cluster_wait_acquire();
@@ -176,23 +192,47 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
             args.num_orig_kv_blocks = orig_topk_padded / TOPK_BLOCK_SIZE;
         }
 
-        args.start_block_idx = batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_block_idx : 0;
-        args.end_block_idx = batch_idx == sched_meta.end_req_idx ? sched_meta.end_block_idx : total_topk_padded / TOPK_BLOCK_SIZE;
-        args.is_no_split = batch_idx == sched_meta.begin_req_idx ? !sched_meta.is_first_req_splitted : (batch_idx == sched_meta.end_req_idx ? !sched_meta.is_last_req_splitted : true);
+        if constexpr (FUSED) {
+            args.start_block_idx = 0;
+            args.end_block_idx = total_topk_padded / TOPK_BLOCK_SIZE;
+            args.is_no_split = true;
+        } else {
+            args.start_block_idx = batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_block_idx : 0;
+            args.end_block_idx = batch_idx == sched_meta.end_req_idx ? sched_meta.end_block_idx : total_topk_padded / TOPK_BLOCK_SIZE;
+            args.is_no_split = batch_idx == sched_meta.begin_req_idx ? !sched_meta.is_first_req_splitted : (batch_idx == sched_meta.end_req_idx ? !sched_meta.is_last_req_splitted : true);
+        }
 
         return args;
     };
 
+    uint32_t math_phase = 0;
+    auto wait_consumers = [&](NamedBarriers barrier) {
+        if constexpr (FUSED) {
+            plan.bar_k_remote_ready[0].arrive();
+            plan.bar_k_remote_ready[0].wait(math_phase);
+            math_phase ^= 1;
+        } else {
+            NamedBarrier::arrive_and_wait(256, barrier);
+        }
+    };
+    auto probability_ptr = [&](int slot) {
+        return FUSED && slot ? reinterpret_cast<bf16*>(wksp_buf + sizeof(SharedMemoryPlan)) : plan.s.data();
+    };
+    auto scale_ptr = [&](int slot) {
+        return FUSED && slot ? reinterpret_cast<float*>(probability_ptr(1) + cosize_v<SmemLayoutS>) : plan.sScale;
+    };
     if (warpgroup_idx == 0) {
-        cutlass::arch::warpgroup_reg_alloc<192>();
+        // Equal PV halves keep two complete K128 output stripes in each consumer WG.
+        cutlass::arch::warpgroup_reg_alloc<FUSED ? 224 : 192>();
 
         TiledMMA tiled_mma_QK = TiledMMA_QK{};
         ThrMMA thr_mma_QK = tiled_mma_QK.get_slice(idx_in_warpgroup);
         TiledMMA tiled_mma_PV = TiledMMA_PV_LocalP{};
         ThrMMA thr_mma_PV = tiled_mma_PV.get_slice(idx_in_warpgroup);
         
+        int q_phase = 0;
         float rL[2], rM[2];
-        Tensor rO = partition_fragment_C(TiledMMA_PV_LocalP{}, Shape<Int<BLOCK_M>, Int<HEAD_DIM_V/2>>{});
+        Tensor rO = partition_fragment_C(tiled_mma_PV, Shape<Int<BLOCK_M>, Int<HEAD_DIM_V/2>>{});
         Tensor rP = partition_fragment_C(TiledMMA_QK{}, Shape<Int<BLOCK_M>, Int<TOPK_BLOCK_SIZE>>{});
         Tensor rS = make_tensor<bf16>(partition_shape_A(TiledMMA_PV_LocalP{}, Shape<Int<BLOCK_M>, Int<TOPK_BLOCK_SIZE>>{}));
 
@@ -213,11 +253,20 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
             cute::fill(rO, 0.);
 
             // Wait for Q
-            plan.bar_q.wait((sched_meta.begin_req_idx-batch_idx)&1);
+            plan.bar_q.wait(q_phase);
+            q_phase ^= 1;
+            if constexpr (FUSED) {
+                static_assert(NUM_HEADS == 64 && MODEL_TYPE == ModelType::V4);
+                rotate_fused_query(sQ, tma_params.output, batch_idx, idx_in_warpgroup);
+                fence_view_async_shared();
+                NamedBarrier(128, NamedBarriers::warpgroup0_sync).arrive_and_wait_unaligned();
+            }
 
             CUTE_NO_UNROLL
             for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; block_idx++) {
-                int buf_idx = (block_idx-args.start_block_idx) % NUM_K_BUFS;
+                int buf_idx = (block_idx - args.start_block_idx + int(FUSED)) % NUM_K_BUFS;
+                auto sS = make_tensor(make_smem_ptr(probability_ptr(buf_idx)), SmemLayoutS{});
+                float* sScale = scale_ptr(buf_idx);
                 Tensor sK = make_tensor(make_smem_ptr(plan.u.k[buf_idx].data()), SmemLayoutK{});
                 Tensor sV = make_tensor(make_smem_ptr(plan.u.k[buf_idx].data()), SmemLayoutHalfV{});
 
@@ -239,16 +288,27 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                 cute::warpgroup_wait<0>();
                 
                 // Calculate S = softmax(mask(scale(P)))
-                if (block_idx != args.start_block_idx)
+                if (!FUSED && block_idx != args.start_block_idx)
                     NamedBarrier::arrive_and_wait(256, NamedBarriers::sScale_and_sS_free);  // Make sure that sScale and sS is free
 
                 // Since in our case TOPK_BLOCK_SIZE == BLOCK_M, so we only need to do OOB checking for the last 2 blocks
-                scale_softmax(rP, rS, rO, params.sm_scale_div_log2, sScale, rM, rL, plan.is_kv_valid[buf_idx], block_idx, idx_in_warpgroup);
+                float alpha[2];
+                scale_softmax<FUSED>(rP, rS, rO, params.sm_scale_div_log2, sScale, rM, rL, plan.is_kv_valid[buf_idx], block_idx, idx_in_warpgroup, alpha);
 
                 // Store S into shared, inform warpgroup 1
                 save_rPb_to_sP(rS, sS, idx_in_warpgroup);
                 fence_view_async_shared();
 
+                if constexpr (FUSED) {
+                    // Publish the probability and rescale tiles to WG1 before advancing.
+                    wait_consumers(NamedBarriers::sScale_and_sS_ready);
+                    CUTE_UNROLL
+                    for (int row = 0; row < 2; ++row) {
+                        auto o = flatten(rO(make_coord(_, row, _), _, _));
+                        CUTE_UNROLL
+                        for (int i = 0; i < size(o); ++i) o(i) *= alpha[row];
+                    }
+                }
                 // Issue O += S @ V
                 gemm<false, -1>(
                     tiled_mma_PV,
@@ -257,7 +317,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                     rO
                 );
 
-                NamedBarrier::arrive(256, NamedBarriers::sScale_and_sS_ready);
+                if constexpr (!FUSED) NamedBarrier::arrive(256, NamedBarriers::sScale_and_sS_ready);
 
                 cute::warpgroup_wait<0>();
 
@@ -271,16 +331,11 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
 
             // Copy the next q
             if (threadIdx.x/32 == 0 && elect_one_sync()) {
-                if (batch_idx != sched_meta.end_req_idx) {
-                    Tensor gQ = flat_divide(
-                        tma_params.tma_Q.get_tma_tensor(tma_params.shape_Q)(_, _, s_q_idx, batch_idx+1),
-                        Tile<Int<BLOCK_M>, Int<HEAD_DIM_K>>{}
-                    )(_, _, head_block_idx, _0{});
-                    launch_tma_copy(tma_params.tma_Q, gQ, sQ, plan.bar_q, TMA::CacheHintSm90::EVICT_FIRST);
-                    plan.bar_q.arrive_and_expect_tx(BLOCK_M*HEAD_DIM_K*sizeof(bf16));
+                if (batch_idx < sched_meta.end_req_idx) {
+                    issue_q(batch_idx + 1);
                 } else {
                     // This kernel is followed by the combine kernel, so we signal PDL here
-                    cudaTriggerProgrammaticLaunchCompletion();
+                    if constexpr (!FUSED) cudaTriggerProgrammaticLaunchCompletion();
                 }
             }
 
@@ -302,7 +357,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
             float o_scales[2];
             CUTE_UNROLL
             for (int i = 0; i < 2; ++i) {
-                if (args.is_no_split) {
+                if (FUSED || args.is_no_split) {
                     o_scales[i] = rL[i] == 0.0f ? 0.0f : __fdividef(1.0f, rL[i] + exp2f(rAttn_sink[i] - rM[i]));
                 } else {
                     o_scales[i] = rL[i] == 0.0f ? 0.0f : __fdividef(1.0f, rL[i]);
@@ -313,10 +368,8 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                 }
             }
 
-            // This is a synchronization point for warpgroup 0/1.
-            // Warpgroup 0 should wait wg 1 for oBuf/oAccumBuf (overlapped with k) to be free
-            // Warpgroup 1 should wait wg 0 for sL to be ready
-            NamedBarrier::arrive_and_wait(256, NamedBarriers::oBuf_free_and_sL_ready);
+            // Publish the per-head normalization factors and release the KV buffers.
+            wait_consumers(NamedBarriers::oBuf_free_and_sL_ready);
 
             CUTE_UNROLL
             for (int i = 0; i < 2; ++i)
@@ -324,15 +377,19 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
             
             int start_head_idx = head_block_idx*BLOCK_M;
             int num_valid_seq_q = min(params.h_q - start_head_idx, BLOCK_M);
-            if (args.is_no_split) {
-                bf16* o_ptr = (bf16*)params.out + batch_idx*params.stride_o_b + s_q_idx*params.stride_o_s_q + start_head_idx*params.stride_o_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_h_q, 1)
-                Tensor gO = make_tensor(make_gmem_ptr(o_ptr), make_layout(
-                    Shape<Int<BLOCK_M>, Int<HEAD_DIM_V>>{},
-                    make_stride(params.stride_o_h_q, _1{})
-                ));
+            if (FUSED || args.is_no_split) {
                 float* gSoftmaxLse = (float*)params.lse + batch_idx*params.stride_lse_b + s_q_idx*params.stride_lse_s_q + start_head_idx;	// (BLOCK_M) : (1)
-
-                store_o<true>(rO, gO, sOBuf, sOAccumBuf, plan, o_scales, tma_params, batch_idx, s_q_idx, head_block_idx, num_valid_seq_q, warpgroup_idx, idx_in_warpgroup);
+                if constexpr (FUSED) {
+                    prefill::sparse_fwd::store_head_major_prefill<0>(
+                        rO, o_scales, tma_params.output, batch_idx, idx_in_warpgroup);
+                } else {
+                    bf16* o_ptr = (bf16*)params.out + batch_idx*params.stride_o_b + s_q_idx*params.stride_o_s_q + start_head_idx*params.stride_o_h_q;
+                    Tensor gO = make_tensor(make_gmem_ptr(o_ptr), make_layout(
+                        Shape<Int<BLOCK_M>, Int<HEAD_DIM_V>>{},
+                        make_stride(params.stride_o_h_q, _1{})
+                    ));
+                    store_o<true>(rO, gO, sOBuf, sOAccumBuf, plan, o_scales, tma_params, batch_idx, s_q_idx, head_block_idx, num_valid_seq_q, warpgroup_idx, idx_in_warpgroup);
+                }
 
                 int i = threadIdx.x;
                 if (i < num_valid_seq_q) {
@@ -340,8 +397,8 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                     gSoftmaxLse[i] = cur_L == 0.0f ? INFINITY : logf(cur_L) + sM[i] / (float)M_LOG2E;
                 }
 
-                cute::tma_store_wait<0>();
-            } else {
+                if constexpr (!FUSED) cute::tma_store_wait<0>();
+            } else if constexpr (!FUSED) {
                 int n_split_idx = batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_split_idx : 0;
                 int split_idx = __ldg(params.num_splits_ptr+batch_idx) + n_split_idx;
                 float* oaccum_ptr = (float*)params.o_accum + split_idx*params.stride_o_accum_split + s_q_idx*params.stride_o_accum_s_q + start_head_idx*params.stride_o_accum_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_accum_h_q, 1)
@@ -361,7 +418,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                 cute::tma_store_wait<0>();
             }
             
-            sync_all_threads_in_cluster();
+            sync_all_threads_in_cluster<FUSED>();
         }
     } else if (warpgroup_idx == 1) {
         cutlass::arch::warpgroup_reg_dealloc<160>();
@@ -377,11 +434,13 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
 
             CUTE_NO_UNROLL
             for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; block_idx++) {
-                int buf_idx = (block_idx-args.start_block_idx) % NUM_K_BUFS;
+                int buf_idx = (block_idx - args.start_block_idx + int(FUSED)) % NUM_K_BUFS;
+                auto sS = make_tensor(make_smem_ptr(probability_ptr(buf_idx)), SmemLayoutS{});
+                float* sScale = scale_ptr(buf_idx);
                 Tensor sV = make_tensor(make_smem_ptr(plan.u.k[buf_idx].data() + (SmemLayoutV{})(_256{}, _0{})), SmemLayoutHalfV{});
 
                 // Wait for S and sScale
-                NamedBarrier::arrive_and_wait(256, NamedBarriers::sScale_and_sS_ready);
+                wait_consumers(NamedBarriers::sScale_and_sS_ready);
 
                 // Scale O
                 float cur_scales[2];
@@ -394,7 +453,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                         cur_rO(i) *= cur_scales[local_row_idx];
                     }
                 }
-                
+
                 // Issue O += S @ V, and wait
                 gemm<false, -1>(
                     tiled_mma_PV,
@@ -411,11 +470,11 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                     plan.bar_k_avail[buf_idx].arrive();
                 }
                 
-                if (block_idx != args.end_block_idx-1)
+                if (!FUSED && block_idx != args.end_block_idx-1)
                     NamedBarrier::arrive(256, NamedBarriers::sScale_and_sS_free);   // Tell WG0 that sScale and sS are available
             }
 
-            NamedBarrier::arrive_and_wait(256, NamedBarriers::oBuf_free_and_sL_ready);
+            wait_consumers(NamedBarriers::oBuf_free_and_sL_ready);
 
             float o_scales[2];
             CUTE_UNROLL
@@ -426,17 +485,21 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                 
             int start_head_idx = head_block_idx*BLOCK_M;
             int num_valid_seq_q = min(params.h_q - start_head_idx, BLOCK_M);
-            if (args.is_no_split) {
-                bf16* o_ptr = (bf16*)params.out + batch_idx*params.stride_o_b + s_q_idx*params.stride_o_s_q + start_head_idx*params.stride_o_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_h_q, 1)
-                Tensor gO = make_tensor(make_gmem_ptr(o_ptr), make_layout(
-                    Shape<Int<BLOCK_M>, Int<HEAD_DIM_V>>{},
-                    make_stride(params.stride_o_h_q, _1{})
-                ));
+            if (FUSED || args.is_no_split) {
+                if constexpr (FUSED) {
+                    prefill::sparse_fwd::store_head_major_prefill<256>(
+                        rO, o_scales, tma_params.output, batch_idx, idx_in_warpgroup);
+                } else {
+                    bf16* o_ptr = (bf16*)params.out + batch_idx*params.stride_o_b + s_q_idx*params.stride_o_s_q + start_head_idx*params.stride_o_h_q;
+                    Tensor gO = make_tensor(make_gmem_ptr(o_ptr), make_layout(
+                        Shape<Int<BLOCK_M>, Int<HEAD_DIM_V>>{},
+                        make_stride(params.stride_o_h_q, _1{})
+                    ));
+                    store_o<true>(rO, gO, sOBuf, sOAccumBuf, plan, o_scales, tma_params, batch_idx, s_q_idx, head_block_idx, num_valid_seq_q, warpgroup_idx, idx_in_warpgroup);
+                }
 
-                store_o<true>(rO, gO, sOBuf, sOAccumBuf, plan, o_scales, tma_params, batch_idx, s_q_idx, head_block_idx, num_valid_seq_q, warpgroup_idx, idx_in_warpgroup);
-
-                cute::tma_store_wait<0>();
-            } else {
+                if constexpr (!FUSED) cute::tma_store_wait<0>();
+            } else if constexpr (!FUSED) {
                 int n_split_idx = batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_split_idx : 0;
                 int split_idx = __ldg(params.num_splits_ptr+batch_idx) + n_split_idx;
                 float* oaccum_ptr = (float*)params.o_accum + split_idx*params.stride_o_accum_split + s_q_idx*params.stride_o_accum_s_q + start_head_idx*params.stride_o_accum_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_accum_h_q, 1)
@@ -449,11 +512,11 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                 cute::tma_store_wait<0>();
             }
 
-            sync_all_threads_in_cluster();
+            sync_all_threads_in_cluster<FUSED>();
         }
     } else {
         // Producer warpgroup
-        cutlass::arch::warpgroup_reg_dealloc<152>();
+        cutlass::arch::warpgroup_reg_dealloc<FUSED ? 120 : 152>();
 
         static_assert(CLUSTER_SIZE == 1 || CLUSTER_SIZE == 2);
         static constexpr int NUM_TOKENS_PER_THREAD = CLUSTER_SIZE == 1 ? 2 : 1;
@@ -465,8 +528,8 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
         CUTE_NO_UNROLL
         for (int batch_idx = sched_meta.begin_req_idx; batch_idx <= sched_meta.end_req_idx; ++batch_idx) {
             MainloopArgs args = get_cur_req_info(batch_idx);
-            int* gIndices = params.indices + batch_idx*params.stride_indices_b + s_q_idx*params.stride_indices_s_q; // (topk) : (1)
-            int* gExtraIndices = params.extra_indices + batch_idx*params.stride_extra_indices_b + s_q_idx*params.stride_extra_indices_s_q; // (extra_topk) : (1)
+            int* gIndices = params.indices + int64_t(batch_idx)*params.stride_indices_b + s_q_idx*params.stride_indices_s_q; // (topk) : (1)
+            int* gExtraIndices = params.extra_indices ? params.extra_indices + int64_t(batch_idx)*params.stride_extra_indices_b + s_q_idx*params.stride_extra_indices_s_q : nullptr; // (extra_topk) : (1)
             
             int nxt_token_indexs[NUM_TOKENS_PER_THREAD];
             CUTE_UNROLL
@@ -483,7 +546,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
             auto process_one_block = [&](int block_idx, auto is_extra_block_t, auto is_first_extra_block_t) {
                 static constexpr bool IS_EXTRA_BLOCK = std::is_same_v<decltype(is_extra_block_t), IsExtraBlock>;
                 static constexpr bool IS_FIRST_EXTRA_BLOCK = std::is_same_v<decltype(is_first_extra_block_t), IsFirstExtraBlock>;
-                int buf_idx = (block_idx-args.start_block_idx) % NUM_K_BUFS;
+                int buf_idx = (block_idx - args.start_block_idx + int(FUSED)) % NUM_K_BUFS;
 
                 int* indices_base;
                 int page_block_size;
@@ -644,6 +707,11 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                 // Signal the barrier
                 plan.bar_k_local_ready[buf_idx].arrive();
                 bar_phase_k ^= 1 << buf_idx;
+                if constexpr (FUSED && !IS_EXTRA_BLOCK) {
+                    // Prefetch the first tile of the next row before the CTA rendezvous.
+                    if (block_idx == 0 && batch_idx != sched_meta.begin_req_idx)
+                        sync_all_threads_in_cluster<FUSED>();
+                }
             };
 
             if constexpr (MODEL_TYPE == ModelType::V32) {
@@ -657,16 +725,31 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
                     process_one_block(block_idx, IsOrigBlock{}, IsNotFirstExtraBlock{});
                 }
 
-                if (args.num_orig_kv_blocks < args.end_block_idx) {
-                    process_one_block(max(args.start_block_idx, args.num_orig_kv_blocks), IsExtraBlock{}, IsFirstExtraBlock{});
-                }
-                CUTE_NO_UNROLL
-                for (int block_idx = max(args.start_block_idx, args.num_orig_kv_blocks)+1; block_idx < args.end_block_idx; ++block_idx) {
-                    process_one_block(block_idx, IsExtraBlock{}, IsNotFirstExtraBlock{});
+                if constexpr (FUSED) {
+                    // Every fused row starts at block zero. Seed the first C2
+                    // indices here so every C2 tile uses the same loop body.
+                    static_assert(CLUSTER_SIZE == 1);
+                    if (args.num_orig_kv_blocks < args.end_block_idx) {
+                        CUTE_UNROLL
+                        for (int r = 0; r < NUM_TOKENS_PER_THREAD; ++r)
+                            nxt_token_indexs[r] = __ldg(gExtraIndices + r * NUM_TOKENS_PER_ROUND + my_token_idx_base);
+                        CUTE_NO_UNROLL
+                        for (int b = args.num_orig_kv_blocks; b < args.end_block_idx; ++b)
+                            process_one_block(b, IsExtraBlock{}, IsNotFirstExtraBlock{});
+                    }
+                } else {
+                    if (args.num_orig_kv_blocks < args.end_block_idx) {
+                        process_one_block(max(args.start_block_idx, args.num_orig_kv_blocks), IsExtraBlock{}, IsFirstExtraBlock{});
+                    }
+                    CUTE_NO_UNROLL
+                    for (int block_idx = max(args.start_block_idx, args.num_orig_kv_blocks)+1; block_idx < args.end_block_idx; ++block_idx) {
+                        process_one_block(block_idx, IsExtraBlock{}, IsNotFirstExtraBlock{});
+                    }
                 }
             }
 
-            sync_all_threads_in_cluster();
+            if (!FUSED || batch_idx == sched_meta.end_req_idx)
+                sync_all_threads_in_cluster<FUSED>();
         }
     }
 #else
@@ -681,6 +764,21 @@ template<typename Kernel, typename TMAParams>
 __global__ void __launch_bounds__(Kernel::NUM_THREADS, 1, Kernel::CLUSTER_SIZE)
 flash_fwd_splitkv_mla_fp8_sparse_kernel(__grid_constant__ const SparseAttnDecodeParams params, __grid_constant__ const TMAParams tma_params) {
     Kernel::devfunc(params, tma_params);
+}
+
+template<typename SmemQ, typename ShapeQ>
+auto make_query_tma(const SparseAttnDecodeParams& params, const ShapeQ& shape_Q) {
+    return cute::make_tma_copy(
+        SM90_TMA_LOAD{},
+        make_tensor(
+            make_gmem_ptr((bf16*)params.q),
+            make_layout(
+                shape_Q,
+                make_stride(params.stride_q_h_q, _1{}, params.stride_q_s_q, params.stride_q_b)
+            )
+        ),
+        SmemQ{}
+    );
 }
 
 template<ModelType MODEL_TYPE, int NUM_HEADS>
@@ -703,17 +801,7 @@ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::run(const SparseAttnDecodeParams &pa
     }
 
     auto shape_Q = make_shape(params.h_q, params.d_qk, params.s_q, params.b);
-    auto tma_Q = cute::make_tma_copy(
-        SM90_TMA_LOAD{},
-        make_tensor(
-            make_gmem_ptr((bf16*)params.q),
-            make_layout(
-                shape_Q,
-                make_stride(params.stride_q_h_q, _1{}, params.stride_q_s_q, params.stride_q_b)
-            )
-        ),
-        SmemLayoutQ{}
-    );
+    auto tma_Q = make_query_tma<SmemLayoutQ>(params, shape_Q);
     
     CUtensorMap tensor_map_o;
     {
