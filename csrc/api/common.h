@@ -53,6 +53,10 @@ struct Arch {
     bool is_sm100f() const {
         return major == 10;
     }
+
+    bool is_sm110a() const {
+        return major == 11 && minor == 0;
+    }
 };
 
 // Convert int64_t stride to int32_t, with overflow check.
