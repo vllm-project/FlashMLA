@@ -363,6 +363,9 @@ def test_small_heads_decode_preserves_sparse_attention(heads, layout, extra_layo
         )
         assert actual[0].data_ptr() == out.data_ptr()
         _assert_small_heads_decode_close(actual, expected)
+        if heads <= 16:
+            # P is accumulated in two BF16 terms: only ties of the reference's own rounding differ.
+            assert (actual[0] == expected[0]).double().mean() > 0.99
         assert torch.isnan(storage[:, :, :8]).all()
         assert torch.isnan(storage[:, :, 8 + heads :]).all()
         if offset:

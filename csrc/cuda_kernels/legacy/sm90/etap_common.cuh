@@ -36,6 +36,10 @@ static constexpr int OUTPUT_DIMS = D_V / NUM_MATH_WARPGROUPS;
 static constexpr float MAX_INIT_VAL = -1e30;
 static constexpr int NUM_COLS = H/4;      // Head columns held by each thread of a 64xH accumulator
 static constexpr int O_LD = D_V + 8;      // Padded row stride of the output staging tile
+// BF16 keeps 8 bits of P, the largest rounding error of this kernel. With one math warpgroup (decode
+// of up to 16 heads, and 32-head V3.2 SplitKV) P is stored as BF16(P) + BF16(P - BF16(P)), and both
+// terms go into the FP32 accumulator. Kernels with two math warpgroups keep one term.
+static constexpr bool SPLIT_P = NUM_MATH_WARPGROUPS == 1;
 
 template<int NUM_TILES>
 using SmemLayoutKTiles = decltype(coalesce(tile_to_shape(
@@ -73,7 +77,7 @@ static constexpr int HALF_O = D_V/2*H/128;
 struct SharedMemoryPlan {
     array_aligned<bf16, cosize_v<SmemLayoutQ>, 1024> q;
     array_aligned<bf16, cosize_v<SmemLayoutK>, 1024> k[NUM_MATH_WARPGROUPS];
-    array_aligned<bf16, cosize_v<SmemLayoutP>, 1024> p[NUM_MATH_WARPGROUPS];
+    array_aligned<bf16, cosize_v<SmemLayoutP>, 1024> p[NUM_MATH_WARPGROUPS][SPLIT_P ? 2 : 1];     // [WG][term]
     union {
         float exchange[HALF_O*128];     // Half of a partial O^T, indexed [elem][thread]
         bf16 o[H*O_LD];
@@ -249,11 +253,11 @@ static __device__ __forceinline__ void compute(
     const uint32_t wg_sync = warpgroup_idx ? NamedBarriers::wg1_sync : NamedBarriers::wg0_sync;
     Tensor sQ = make_tensor(make_smem_ptr(plan.q.data()), SmemLayoutQ{});
     Tensor sK = make_tensor(make_smem_ptr(plan.k[warpgroup_idx].data()), SmemLayoutK{});
-    Tensor sP = make_tensor(make_smem_ptr(plan.p[warpgroup_idx].data()), SmemLayoutP{});
-    Tensor sPt = make_tensor(make_smem_ptr(plan.p[warpgroup_idx].data()), SmemLayoutPTransposed{});
+    constexpr int P_TERMS = SPLIT_P ? 2 : 1;
     Tensor rO = partition_fragment_C(TiledMMA_PV{}, Shape<Int<D_V>, Int<H>>{});
     Tensor rS = partition_fragment_C(TiledMMA_QK{}, Shape<Int<B_TOPK>, Int<H>>{});
     Tensor rP = make_fragment_like<bf16>(rS);
+    Tensor rP_residual = make_fragment_like<bf16>(rS);
 
     float rM[NUM_COLS], rL[NUM_COLS];
     CUTE_UNROLL
@@ -322,13 +326,22 @@ static __device__ __forceinline__ void compute(
             rL[s] = rL[s]*scale_for_o[s] + (p0 + p1);
             rP(i) = (bf16)p0;
             rP(i+2) = (bf16)p1;
+            if constexpr (SPLIT_P) {
+                // The subtractions are exact
+                rP_residual(i) = (bf16)(p0 - (float)rP(i));
+                rP_residual(i+2) = (bf16)(p1 - (float)rP(i+2));
+            }
         }
 
         // Save P^T (the previous PV has finished reading it), rescale O^T
         {
             auto r2s_copy = make_tiled_copy_C(Copy_Atom<STSM_T, bf16>{}, TiledMMA_QK{});
             ThrCopy thr_copy = r2s_copy.get_slice(idx_in_warpgroup);
-            cute::copy(r2s_copy, thr_copy.retile_S(rP), thr_copy.partition_D(sPt));
+            CUTE_UNROLL
+            for (int term = 0; term < P_TERMS; ++term) {
+                Tensor sPt = make_tensor(make_smem_ptr(plan.p[warpgroup_idx][term].data()), SmemLayoutPTransposed{});
+                cute::copy(r2s_copy, thr_copy.retile_S(term ? rP_residual : rP), thr_copy.partition_D(sPt));
+            }
         }
         fence_view_async_shared();
         CUTE_UNROLL
@@ -343,7 +356,11 @@ static __device__ __forceinline__ void compute(
         for (int half = 0; half < 2; ++half) {
             Tensor sVt = make_tensor(make_smem_ptr(plan.k[warpgroup_idx].data() + half*(B_TOPK*D_V/2)), SmemLayoutHalfVt{});
             Tensor rO_half = make_tensor(rO.data() + half*HALF_O, partition_fragment_C(TiledMMA_PV{}, Shape<Int<D_V/2>, Int<H>>{}).layout());
-            gemm_ss(false, TiledMMA_PV{}, sVt, sP, rO_half, idx_in_warpgroup);
+            CUTE_UNROLL
+            for (int term = 0; term < P_TERMS; ++term) {
+                Tensor sP = make_tensor(make_smem_ptr(plan.p[warpgroup_idx][term].data()), SmemLayoutP{});
+                gemm_ss(false, TiledMMA_PV{}, sVt, sP, rO_half, idx_in_warpgroup);
+            }
             warpgroup_commit_batch();
         }
         warpgroup_wait<1>();
